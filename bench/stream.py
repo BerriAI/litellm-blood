@@ -20,6 +20,8 @@ SCENARIOS = {
     "latency": dict(stream=True, delay=1000, gap=20, rates=[400], cores=[1, 2, 4], runs=10, seconds=10, warmup=4),
     # instant upstream, rising rate: where does each gateway stop keeping up
     "capacity": dict(stream=True, delay=0, gap=0, rates=[1000, 2000, 3000, 4000, 6000, 8000], cores=[4], runs=3, seconds=6, warmup=2),
+    # the two rates where both gateways start to queue, with enough runs to see how often each one does
+    "edge": dict(stream=True, delay=0, gap=0, rates=[6000, 8000], cores=[4], runs=10, seconds=6, warmup=2),
     # 10 s streams, about 4,000 in flight
     "inflight": dict(stream=True, delay=2000, gap=80, rates=[400, 800], cores=[4], runs=3, seconds=15, warmup=11),
     # non-streaming with a 1 s upstream. Blood holds a worker thread per unary call, so it gets 190 of them.

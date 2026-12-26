@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use futures_util::FutureExt;
 use serde::{
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
     ser::SerializeMap,
@@ -1052,9 +1053,49 @@ struct OpenStream {
     upstream: reqwest::Response,
     translator: StreamTranslator,
     flight: Option<Flight>,
+    ahead: Option<reqwest::Result<Option<Bytes>>>,
 }
 
+const COALESCE_BYTES: usize = 16 * 1024;
+/// A frame that hyper has already read from the socket shows up on the third poll.
+const READY_POLLS: usize = 4;
+
 impl OpenStream {
+    async fn next(&mut self) -> reqwest::Result<Option<Bytes>> {
+        match self.ahead.take() {
+            Some(read) => read,
+            None => self.upstream.chunk().await,
+        }
+    }
+
+    /// hyper's client hands over one upstream frame at a time and decodes the next only after the last was taken,
+    /// so without this every event costs its own write to the client even when many arrived in one read.
+    async fn feed_ready(&mut self, out: &mut Vec<u8>) {
+        while out.len() < COALESCE_BYTES && !self.translator.finished {
+            let mut read = None;
+            for _ in 0..READY_POLLS {
+                read = self.upstream.chunk().now_or_never();
+                if read.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            match read {
+                Some(Ok(Some(chunk))) => {
+                    if self.translator.feed(&chunk, out).is_err() {
+                        self.ahead = Some(Ok(None));
+                        return;
+                    }
+                }
+                Some(read) => {
+                    self.ahead = Some(read);
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+
     fn settle(&mut self, status: &str) {
         if let Some(flight) = self.flight.take() {
             flight.settle(self.translator.usage, status);
@@ -1075,17 +1116,19 @@ fn stream_response(flight: Flight, upstream: reqwest::Response) -> Response {
         upstream,
         translator,
         flight: Some(flight),
+        ahead: None,
     };
     let body = futures_util::stream::unfold(Some(open), |state| async move {
         let mut open = state?;
         let mut out = Vec::with_capacity(1024);
         loop {
-            match open.upstream.chunk().await {
+            match open.next().await {
                 Ok(Some(chunk)) => {
                     if open.translator.feed(&chunk, &mut out).is_err() {
                         break;
                     }
                     if !out.is_empty() {
+                        open.feed_ready(&mut out).await;
                         return Some((Ok(Bytes::from(out)), Some(open)));
                     }
                 }
@@ -1331,6 +1374,9 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, raw: Bytes) -
         Err(rejection) => rejection.into_response(),
     }
 }
+
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 async fn write_logs(mut logs: mpsc::UnboundedReceiver<String>, path: String) {
     let Ok(mut file) = tokio::fs::OpenOptions::new()
