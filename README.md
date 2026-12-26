@@ -116,7 +116,7 @@ No upstream delay and no gap between frames, so the gateway is the only thing sl
 |---|---|---|---|---|---|---|
 | 1,000 | 4.7 | 1.8 | 0 | 0 | 0.7 | 1.5 |
 | 2,000 | 112 | 9.5 | 0 | 0 | 0.6 | 1.3 |
-| 3,000 | 312 (31 to 1,649 across runs) | 526 (9 to 7,621 across runs) | 0 | 0 | 0.6 | 1.2 |
+| 3,000 | 312 (runs ranged from 21 to 1,639) | 526 (runs ranged from 0 to 7,610) | 0 | 0 | 0.6 | 1.2 |
 | 4,000 | 2,172 | 8,352 | 0 | 0 | 0.5 | 1.0 |
 | 6,000 | 11,820 | 24,384 | 140 of 108,000 | 25,017 of 108,000 | | |
 
