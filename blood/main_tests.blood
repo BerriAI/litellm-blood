@@ -1,119 +1,48 @@
-namespace gateway
+namespace lite
 
-priv fn sonnet() -> ModelConfig {
-    ModelConfig {
-        model_name: "claude-sonnet",
-        bedrock_model_id: "anthropic.claude-3-5-sonnet-20240620-v1:0",
-        input_cost_per_token: 0.000003,
-        output_cost_per_token: 0.000015,
-        cache_read_input_token_cost: 0.0000003,
-        cache_creation_input_token_cost: 0.00000375,
+priv const CONFIG: str = "model_list:\n  - model_name: sonnet\n    litellm_params:\n      model: anthropic/claude-sonnet-4-5\n      api_key: k1\n      api_base: http://up/\n  - model_name: gpt\n    litellm_params:\n      model: codex/gpt-5\n      api_key: k2\n  - model_name: anthropic/*\n    litellm_params:\n      model: anthropic/*\n      api_key: k3\nmcp_servers:\n  tools:\n    url: http://mcp/x\n    auth_type: basic\n    auth_value: user:pass\n    static_headers:\n      x-static: fixed\n    extra_headers:\n      - X-Trace-Id\ngeneral_settings:\n  master_key: sk-master\n"
+
+test "load_state reads models, the wildcard route, mcp servers and the master key" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let state = load_state(CONFIG)?
+        assert state.has_master && state.master_key == "sk-master"
+        assert state.model_names.len() == 3 && state.routes.len() == 2 && state.has_wildcard
+        assert state.routes[0].api_base == "http://up" && state.routes[0].upstream_model == "claude-sonnet-4-5"
+        assert state.routes[1].provider == PROVIDER_OPENAI && state.routes[1].api_base == "https://api.openai.com"
+        assert state.mcp.len() == 1 && state.mcp[0].auth_name == "authorization"
+        assert state.mcp[0].auth_value == "Basic ${std.enc.base64_str(std.bytes.of_str("user:pass"), std.enc.Base64.Standard)}"
+        assert state.mcp[0].static_names[0] == "x-static" && state.mcp[0].extra_headers[0] == "x-trace-id"
     }
 }
 
-test "to_converse maps system, sampling fields, tools and cache points" {
-    let body = std.json.Value.parse(r#"{"model":"m","max_tokens":64,"temperature":0.5,"top_k":5,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"t","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"t","input":{"x":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done","is_error":true}]}]}"#)?
-    let out = to_converse(body)?
-    assert out == r#"{"messages":[{"role":"user","content":[{"text":"hi"}]},{"role":"assistant","content":[{"toolUse":{"toolUseId":"a","name":"t","input":{"x":1}}}]},{"role":"user","content":[{"toolResult":{"toolUseId":"a","content":[{"text":"done"}],"status":"error"}}]}],"system":[{"text":"sys"},{"cachePoint":{"type":"default"}}],"inferenceConfig":{"maxTokens":64,"temperature":0.5},"toolConfig":{"tools":[{"toolSpec":{"name":"t","inputSchema":{"json":{"type":"object"}}}}],"toolChoice":{"any":{}}},"additionalModelRequestFields":{"top_k":5}}"#
-}
-
-test "to_converse rejects a body without max_tokens" {
-    let body = std.json.Value.parse(r#"{"messages":[]}"#)?
-    let out: Option<str> = try to_converse(body)
-    assert out is .None
-}
-
-test "from_converse maps tool use, stop reason and usage" {
-    let reply = std.json.Value.parse(r#"{"output":{"message":{"content":[{"text":"ok"},{"toolUse":{"toolUseId":"a","name":"t","input":{"x":1}}}]}},"stopReason":"tool_use","usage":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":7,"cacheWriteInputTokens":3}}"#)?
-    let usage = read_usage(reply)
-    let out = from_converse(reply, "m", "msg_1", usage)?
-    assert out == r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"a","name":"t","input":{"x":1}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}"#
-}
-
-test "cost_of prices each token class at its own rate" {
-    let cost = cost_of(sonnet(), Usage { input: 1000, output: 100, cache_read: 2000, cache_write: 400 })
-    let expected = 1000.0 * 0.000003 + 100.0 * 0.000015 + 2000.0 * 0.0000003 + 400.0 * 0.00000375
-    assert std.f64.abs(cost - expected) < 1e-12
-}
-
-test "authorize enforces blocked keys, budgets and model allowlists" {
-    let key = KeyConfig { token_hash: "h", key_alias: "a", user_id: "u", team_id: "t", max_budget: 1.0, models: ["claude-sonnet"], blocked: false }
-    assert (try authorize(key, 0.5, "claude-sonnet")) is .Ok(_)
-    assert (try authorize(key, 1.0, "claude-sonnet")) is .Err(_)
-    assert (try authorize(key, 0.0, "claude-haiku")) is .Err(_)
-    let blocked = KeyConfig { token_hash: "h", key_alias: "a", user_id: "u", team_id: "t", max_budget: 0.0, models: [], blocked: true }
-    assert (try authorize(blocked, 0.0, "claude-sonnet")) is .Err(_)
-}
-
-test "hash_token is the lowercase hex SHA-256 of the key" {
-    assert hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-}
-
-priv fn push_be_u32(mut out: Vec<u8>, v: u64) {
-    out.push((v / 16777216 % 256).to_u8())
-    out.push((v / 65536 % 256).to_u8())
-    out.push((v / 256 % 256).to_u8())
-    out.push((v % 256).to_u8())
-}
-
-priv fn event_frame(mut out: Vec<u8>, kind: str, payload: str) {
-    let headers: Vec<u8> = []
-    headers.push(11u8)
-    headers.push_bytes(std.bytes.of_str(":event-type"))
-    headers.push(7u8)
-    headers.push(0u8)
-    headers.push(kind.len().to_u8())
-    headers.push_bytes(std.bytes.of_str(kind))
-    let frame: Vec<u8> = []
-    push_be_u32(mut frame, 16 + headers.len() + payload.len())
-    push_be_u32(mut frame, headers.len())
-    push_be_u32(mut frame, std.hash.crc32(frame).to_u64())
-    frame.push_bytes(headers)
-    frame.push_bytes(std.bytes.of_str(payload))
-    push_be_u32(mut frame, std.hash.crc32(frame).to_u64())
-    out.push_bytes(frame)
-}
-
-priv fn new_flight() -> Flight {
-    Flight { key: 0, model: 0, hash: "h", request_id: "msg_1", start_ns: 0, status: 200, model_name: "m", pending: [], open_block: -1, stop_reason: "end_turn", usage: Usage {}, finished: false }
-}
-
-priv fn sample_stream() -> Vec<u8> {
-    let wire: Vec<u8> = []
-    event_frame(mut wire, "messageStart", r#"{"role":"assistant"}"#)
-    event_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#)
-    event_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":0}"#)
-    event_frame(mut wire, "contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"a","name":"t"}}}"#)
-    event_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"x\":1}"}}}"#)
-    event_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":1}"#)
-    event_frame(mut wire, "messageStop", r#"{"stopReason":"tool_use"}"#)
-    event_frame(mut wire, "metadata", r#"{"usage":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":7,"cacheWriteInputTokens":3}}"#)
-    wire
-}
-
-priv const SAMPLE_SSE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"t\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":3}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-
-test "stream_feed turns event frames split at any byte into Anthropic events" {
-    let wire = sample_stream()
-    let f = new_flight()
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while at < wire.len() {
-        let end = if at + 5 < wire.len() { at + 5 } else { wire.len() }
-        stream_feed(mut f, wire[at..end], mut out)?
-        at = end
+test "resolve prefers exact routes and falls back to the wildcard" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let state = load_state(CONFIG)?
+        assert resolve(state, "gpt")? == 1
+        assert resolve(state, "anthropic/claude-opus-4")? == state.routes.len()
+        assert wildcard_model("anthropic", "anthropic/claude-opus-4") == "claude-opus-4"
+        assert wildcard_model("anthropic", "other") == "other"
     }
-    assert out.to_str()? == SAMPLE_SSE
-    assert f.finished
-    assert f.usage.input == 10 && f.usage.output == 2 && f.usage.cache_read == 7 && f.usage.cache_write == 3
 }
 
-test "stream_feed rejects a frame whose checksum does not match" {
-    let wire = sample_stream()
-    wire[40] = wire[40] ^ 1u8
-    let f = new_flight()
-    let out = std.bytes.Bytes.new()
-    let fed: bool = try { stream_feed(mut f, wire, mut out)? ; true } catch { _ => false }
-    assert !fed
-    assert !f.finished
+test "load_state rejects bad model definitions" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let no_prefix: Option<State> = try load_state("model_list:\n  - model_name: a\n    litellm_params:\n      model: claude\n      api_key: k\n")
+        assert no_prefix is .None
+        let unknown: Option<State> = try load_state("model_list:\n  - model_name: a\n    litellm_params:\n      model: bedrock/claude\n      api_key: k\n")
+        assert unknown is .None
+        let no_key: Option<State> = try load_state("model_list:\n  - model_name: a\n    litellm_params:\n      model: openai/gpt\n")
+        assert no_key is .None
+        let missing_env: Option<State> = try load_state("model_list:\n  - model_name: a\n    litellm_params:\n      model: openai/gpt\n      api_key: os.environ/NOPE\n")
+        assert missing_env is .None
+        let empty: Option<State> = try load_state("general_settings:\n  master_key: x\n")
+        assert empty is .None
+    }
+}
+
+test "mcp credential headers are never forwarded and the server query is read" {
+    assert is_credential_header("authorization") && is_credential_header("x-api-key") && is_credential_header("x-litellm-mcp-server")
+    assert !is_credential_header("x-trace-id")
+    assert (query_server("a=1&server=tools&b=2") ?? "") == "tools"
+    assert query_server("a=1") is .None
 }
