@@ -1,0 +1,11 @@
+{
+  "keys": [
+    {"token_hash": "b0962662e937d44c699c8305d90cbf190b3150c59b13863d1380b5cc3c711bb7", "key_alias": "bench", "user_id": "bench-user", "team_id": "bench-team", "max_budget": 0.0, "models": ["claude-sonnet"], "blocked": false},
+    {"token_hash": "de2b90f0eb80834e8f48a307843ee40de403107073ef3a95ed5bd672f8e0f23e", "key_alias": "tiny-budget", "user_id": "bench-user", "team_id": "bench-team", "max_budget": 0.002, "models": [], "blocked": false},
+    {"token_hash": "dd866a0b2a5217ec2bf5d5b17f7b3cb87860c0edcda08a9239493680a90cc2b2", "key_alias": "blocked", "user_id": "bench-user", "team_id": "bench-team", "max_budget": 0.0, "models": [], "blocked": true}
+  ],
+  "models": [
+    {"model_name": "claude-sonnet", "bedrock_model_id": "anthropic.claude-3-5-sonnet-20240620-v1:0", "input_cost_per_token": 0.000003, "output_cost_per_token": 0.000015, "cache_read_input_token_cost": 0.0000003, "cache_creation_input_token_cost": 0.00000375},
+    {"model_name": "claude-haiku", "bedrock_model_id": "anthropic.claude-3-haiku-20240307-v1:0", "input_cost_per_token": 0.00000025, "output_cost_per_token": 0.00000125, "cache_read_input_token_cost": 0.00000003, "cache_creation_input_token_cost": 0.0000003}
+  ]
+}
