@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use base64::Engine;
-use futures_util::TryStreamExt;
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -546,10 +546,55 @@ async fn forward_llm(
     Ok(relay(upstream, headers))
 }
 
+const COALESCE_BYTES: usize = 16 * 1024;
+/// A frame that hyper has already read from the socket shows up within a few polls.
+const READY_POLLS: usize = 4;
+
+/// hyper's client hands over one upstream frame at a time and decodes the next only after the last was taken,
+/// so without this every event costs its own write to the client even when many arrived in one read.
+fn coalesced(
+    upstream: reqwest::Response,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::try_unfold(
+        (upstream, None::<reqwest::Result<Option<Bytes>>>),
+        |(mut upstream, ahead)| async move {
+            let first = match ahead {
+                Some(read) => read,
+                None => upstream.chunk().await,
+            };
+            let Some(first) = first.map_err(std::io::Error::other)? else {
+                return Ok(None);
+            };
+            let mut ahead = None;
+            let mut out: Option<Vec<u8>> = None;
+            'fill: while out.as_ref().map_or(first.len(), Vec::len) < COALESCE_BYTES {
+                let mut read = None;
+                for _ in 0..READY_POLLS {
+                    read = upstream.chunk().now_or_never();
+                    if read.is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                match read {
+                    Some(Ok(Some(chunk))) => out
+                        .get_or_insert_with(|| first.to_vec())
+                        .extend_from_slice(&chunk),
+                    Some(read) => {
+                        ahead = Some(read);
+                        break 'fill;
+                    }
+                    None => break 'fill,
+                }
+            }
+            Ok(Some((out.map_or(first, Bytes::from), (upstream, ahead))))
+        },
+    )
+}
+
 fn relay(upstream: reqwest::Response, headers: HeaderMap) -> Response {
     let status = upstream.status();
-    let stream = upstream.bytes_stream().map_err(std::io::Error::other);
-    let mut response = Response::new(Body::from_stream(stream));
+    let mut response = Response::new(Body::from_stream(coalesced(upstream)));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response

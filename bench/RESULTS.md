@@ -4,6 +4,10 @@ Measured 2026-12-26 on one 8 core Intel Xeon VM (31 GB), Blood 0.0.23, Rust rele
 codegen unit, mimalloc), both gateways built by `build.sh`. The upstream is `bin/mock-provider` on
 loopback over plain HTTP, so these numbers say nothing about TLS or a real provider.
 
+> The Rust rows in the tables below, other than the "Peak per worker" section, were measured before the Rust
+> gateway coalesced upstream frames into one write. With an instant upstream that overstates Rust's CPU per
+> request and latency. They are being rerun with the current build.
+
 ## Method
 
 - Same cores for both: the gateway is pinned to 1, 2 or 4 cores with `taskset`; Blood runs one reactor per
@@ -36,9 +40,56 @@ No request failed or was dropped in any run reported below.
   to first byte clearly (3 ms added against 57 ms): Blood needs the whole core at that rate (2.5 ms CPU per
   request at 400/s). On 2 cores Rust wins p50 by about 3 ms. Non-streaming at 1,000 requests/s goes to Blood
   at p99 (3 ms added against 20 ms).
-- **Capacity: no winner shown.** Over 10 runs each at 2,500, 3,000 and 3,500 requests/s neither side's
-  latency was distinguishable. The harness itself runs out near there (see Limits), so this benchmark does not
-  find either gateway's ceiling.
+- **Peak per worker: Blood.** One Blood worker held 4,500 requests/s, one Rust worker 2,500, each on one
+  core (see the next section for the conditions).
+
+## Peak per worker
+
+**One Blood worker (1 reactor on 1 core) held 4,500 streaming requests/s and did not hold 5,000. One Rust
+worker (1 tokio worker on the same core) held 2,500 and did not hold 3,000.** CPU per request in the runs that
+held: about 0.20 ms for Blood at 4,500/s, 0.31 ms for Rust at 2,500/s.
+
+Conditions, which the number does not hold without:
+
+- Measured 2026-12-26 on one 16 core Intel Xeon VM (63 GB). Gateway pinned to core 0, load generator on
+  cores 4-9, mock provider on cores 10-15 (`GATEWAY_CPUS=0 LOAD_CPUS=4-9 MOCK_CPUS=10-15 bench/stream.py
+  peak-stream bench/peak.jsonl`).
+- `/v1/messages` streaming, the 6:3:1 body mix, mock upstream on loopback with no delay and no gap between its
+  100 chunks. No TLS, no real provider, no network.
+- Open loop, 8 second runs after 2 seconds of warmup, rates in steps of 500/s, 5 runs per gateway and rate,
+  Blood and Rust interleaved in shuffled order. Requests time out after 15 s.
+- A run holds its rate when no request failed or was dropped and total p99 stayed under 1 s.
+- The VM's host took between 3% and 47% of the gateway's core from run to run (steal, recorded per run as
+  `steal_cores`), and a run that lost much of its core queued at rates the same gateway held in other runs.
+  The peak is read from the quiet runs, where steal was under 10%: all 3 quiet Blood runs at 4,500/s held, and
+  both quiet Rust runs at 2,500/s. That is few runs; the true ceilings lie between the rate held and the next
+  step up.
+- The mock and the load generator were not the limit: straight against the mock at 5,000/s all 5 runs
+  finished with no errors.
+- The Rust gateway here coalesces upstream frames that arrive together into one write. Without that it
+  wrote about 26 times per stream and one worker failed at 900/s; that build is not what is reported.
+
+`bench/peak.py` prints this from `peak.jsonl`:
+
+| gateway | rate/s | runs | held | quiet runs | quiet held | cpu ms/req (held) | total p99 ms, quiet runs |
+|---|---|---|---|---|---|---|---|
+| blood | 1500 | 5 | 5 | 3 | 3 | 0.25 | 13, 11, 10 |
+| blood | 2000 | 5 | 4 | 2 | 2 | 0.28 | 18, 24 |
+| blood | 2500 | 5 | 5 | 2 | 2 | 0.27 | 15, 14 |
+| blood | 3000 | 5 | 4 | 1 | 1 | 0.25 | 113 |
+| blood | 3500 | 5 | 3 | 2 | 2 | 0.22 | 144, 282 |
+| blood | 4000 | 5 | 0 | 0 | 0 | - | - |
+| blood | 4500 | 5 | 3 | 3 | 3 | 0.20 | 719, 70, 184 |
+| blood | 5000 | 5 | 0 | 1 | 0 | - | 3144 |
+| direct | 5000 | 5 | 5 | 5 | 5 | - | 88, 19, 18, 15, 13 |
+| rust | 1500 | 5 | 4 | 1 | 1 | 0.43 | 86 |
+| rust | 2000 | 5 | 2 | 3 | 2 | 0.34 | 101, 133, 1505 |
+| rust | 2500 | 5 | 2 | 2 | 2 | 0.31 | 74, 100 |
+| rust | 3000 | 5 | 0 | 1 | 0 | - | 7767 |
+| rust | 3500 | 5 | 0 | 0 | 0 | - | - |
+| rust | 4000 | 5 | 0 | 2 | 0 | - | 15177, 13897 |
+| rust | 4500 | 5 | 0 | 3 | 0 | - | 13777, 14075, 15093 |
+| rust | 5000 | 5 | 0 | 1 | 0 | - | 14725 |
 
 ## Streaming and non-streaming with a 1 second upstream: added latency (ms)
 
