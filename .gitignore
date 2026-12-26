@@ -1,3 +1,4 @@
 /bin/
 /rust/target/
 *.jsonl
+bench/huge.json

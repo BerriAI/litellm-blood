@@ -48,3 +48,72 @@ test "authorize enforces blocked keys, budgets and model allowlists" {
 test "hash_token is the lowercase hex SHA-256 of the key" {
     assert hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 }
+
+priv fn push_be_u32(mut out: Vec<u8>, v: u64) {
+    out.push((v / 16777216 % 256).to_u8())
+    out.push((v / 65536 % 256).to_u8())
+    out.push((v / 256 % 256).to_u8())
+    out.push((v % 256).to_u8())
+}
+
+priv fn event_frame(mut out: Vec<u8>, kind: str, payload: str) {
+    let headers: Vec<u8> = []
+    headers.push(11u8)
+    headers.push_bytes(std.bytes.of_str(":event-type"))
+    headers.push(7u8)
+    headers.push(0u8)
+    headers.push(kind.len().to_u8())
+    headers.push_bytes(std.bytes.of_str(kind))
+    let frame: Vec<u8> = []
+    push_be_u32(mut frame, 16 + headers.len() + payload.len())
+    push_be_u32(mut frame, headers.len())
+    push_be_u32(mut frame, std.hash.crc32(frame).to_u64())
+    frame.push_bytes(headers)
+    frame.push_bytes(std.bytes.of_str(payload))
+    push_be_u32(mut frame, std.hash.crc32(frame).to_u64())
+    out.push_bytes(frame)
+}
+
+priv fn new_flight() -> Flight {
+    Flight { key: 0, model: 0, hash: "h", request_id: "msg_1", start_ns: 0, status: 200, model_name: "m", pending: [], open_block: -1, stop_reason: "end_turn", usage: Usage {}, finished: false }
+}
+
+priv fn sample_stream() -> Vec<u8> {
+    let wire: Vec<u8> = []
+    event_frame(mut wire, "messageStart", r#"{"role":"assistant"}"#)
+    event_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#)
+    event_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":0}"#)
+    event_frame(mut wire, "contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"a","name":"t"}}}"#)
+    event_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"x\":1}"}}}"#)
+    event_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":1}"#)
+    event_frame(mut wire, "messageStop", r#"{"stopReason":"tool_use"}"#)
+    event_frame(mut wire, "metadata", r#"{"usage":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":7,"cacheWriteInputTokens":3}}"#)
+    wire
+}
+
+priv const SAMPLE_SSE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"t\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":3}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+test "stream_feed turns event frames split at any byte into Anthropic events" {
+    let wire = sample_stream()
+    let f = new_flight()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < wire.len() {
+        let end = if at + 5 < wire.len() { at + 5 } else { wire.len() }
+        stream_feed(mut f, wire[at..end], mut out)?
+        at = end
+    }
+    assert out.to_str()? == SAMPLE_SSE
+    assert f.finished
+    assert f.usage.input == 10 && f.usage.output == 2 && f.usage.cache_read == 7 && f.usage.cache_write == 3
+}
+
+test "stream_feed rejects a frame whose checksum does not match" {
+    let wire = sample_stream()
+    wire[40] = wire[40] ^ 1u8
+    let f = new_flight()
+    let out = std.bytes.Bytes.new()
+    let fed: bool = try { stream_feed(mut f, wire, mut out)? ; true } catch { _ => false }
+    assert !fed
+    assert !f.finished
+}

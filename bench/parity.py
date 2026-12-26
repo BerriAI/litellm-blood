@@ -3,7 +3,7 @@
 The upstream here is a recording mock that recomputes the SigV4 signature independently, so a
 request either gateway signs wrongly comes back as 403.
 """
-import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.request, urllib.error
+import hashlib, hmac, http.client, json, os, struct, subprocess, sys, threading, time, urllib.request, urllib.error, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
@@ -12,6 +12,25 @@ ACCESS, SECRET, REGION = "AKIDPARITY", "parity-secret", "us-east-1"
 TOOL_REPLY = {"output": {"message": {"role": "assistant", "content": [{"text": "Checking."}, {"toolUse": {"toolUseId": "tu_1", "name": "get_weather", "input": {"city": "Paris"}}}]}}, "stopReason": "tool_use", "usage": {"inputTokens": 300, "outputTokens": 25, "cacheReadInputTokens": 1000, "cacheWriteInputTokens": 200}}
 TEXT_REPLY = {"output": {"message": {"role": "assistant", "content": [{"text": "Hello \"there\"\n\u00e9"}]}}, "stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 40}}
 seen = []
+
+def frame(kind, payload):
+    headers = b"".join(bytes([len(n)]) + n.encode() + b"\x07" + struct.pack(">H", len(v)) + v.encode() for n, v in ((":event-type", kind), (":content-type", "application/json"), (":message-type", "event")))
+    body = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    out = prelude + struct.pack(">I", zlib.crc32(prelude)) + headers + body
+    return out + struct.pack(">I", zlib.crc32(out))
+
+def stream_frames(tools):
+    frames = [frame("messageStart", {"role": "assistant"})]
+    frames += [frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": t}}) for t in ("Hello ", "\"there\"\n", "\u00e9")]
+    frames.append(frame("contentBlockStop", {"contentBlockIndex": 0}))
+    if tools:
+        frames.append(frame("contentBlockStart", {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tu_1", "name": "get_weather"}}}))
+        frames += [frame("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"toolUse": {"input": t}}}) for t in ('{"city": ', '"Paris"}')]
+        frames.append(frame("contentBlockStop", {"contentBlockIndex": 1}))
+    frames.append(frame("messageStop", {"stopReason": "tool_use" if tools else "end_turn"}))
+    frames.append(frame("metadata", {"usage": {"inputTokens": 300, "outputTokens": 25, "cacheReadInputTokens": 1000, "cacheWriteInputTokens": 200}, "metrics": {"latencyMs": 5}}))
+    return b"".join(frames)
 
 def sign(key, msg):
     return hmac.new(key, msg.encode(), hashlib.sha256).digest()
@@ -38,11 +57,33 @@ class Mock(BaseHTTPRequestHandler):
         status, out = (200, json.dumps(reply).encode()) if ok else (403, b'{"message":"bad signature"}')
         if any(m["content"] == [{"text": "fail upstream"}] for m in parsed["messages"]):
             status, out = 429, b'{"message":"throttled"}'
+        if ok and status == 200 and self.path.endswith("/converse-stream"):
+            return self.stream(parsed)
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
+    def stream(self, parsed):
+        """Sends the frames in 7 byte pieces so every frame arrives split across reads."""
+        data = stream_frames("toolConfig" in parsed)
+        mode = parsed["messages"][0]["content"][0]["text"]
+        if mode == "truncate upstream":
+            data = data[:len(data) * 2 // 3]
+        if mode == "corrupt upstream":
+            data = data[:200] + bytes([data[200] ^ 1]) + data[201:]
+        self.send_response(200)
+        self.send_header("content-type", "application/vnd.amazon.eventstream")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        for i in range(0, len(data), 7):
+            piece = data[i:i + 7]
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+            self.wfile.flush()
+            time.sleep(0.0005)
+        if mode != "truncate upstream":
+            self.wfile.write(b"0\r\n\r\n")
+        self.close_connection = True
     def log_message(self, *a):
         pass
 
@@ -68,14 +109,37 @@ CASES = [
     ("invalid JSON", "bench-key", b"{nope"),
     ("missing max_tokens", "bench-key", {"model": "claude-sonnet", "messages": []}),
     ("unsupported block", "bench-key", {**SIMPLE, "messages": [{"role": "user", "content": [{"type": "video"}]}]}),
-    ("stream not implemented", "bench-key", {**SIMPLE, "stream": True}),
+    ("stream text", "bench-key", {**SIMPLE, "stream": True}),
+    ("stream tools", "Bearer bench-key", {**BIG, "stream": True}),
+    ("stream upstream 429", "bench-key", {**SIMPLE, "stream": True, "messages": [{"role": "user", "content": "fail upstream"}]}),
+    ("stream truncated by upstream", "bench-key", {**SIMPLE, "stream": True, "messages": [{"role": "user", "content": "truncate upstream"}]}),
+    ("stream with a corrupt frame", "bench-key", {**SIMPLE, "stream": True, "messages": [{"role": "user", "content": "corrupt upstream"}]}),
+    ("stream blocked key", "blocked-key", {**SIMPLE, "stream": True}),
     ("upstream 429", "bench-key", {**SIMPLE, "messages": [{"role": "user", "content": "fail upstream"}]}),
     ("budget 1 of 3", "tiny-budget-key", SIMPLE),
     ("budget 2 of 3", "tiny-budget-key", SIMPLE),
     ("budget 3 of 3", "tiny-budget-key", SIMPLE),
     ("budget exceeded", "tiny-budget-key", SIMPLE),
 ]
-EXPECTED = [200, 200, 200, 200, 401, 401, 403, 403, 404, 400, 400, 400, 400, 429, 200, 200, 200, 400]
+EXPECTED = [200, 200, 200, 200, 401, 401, 403, 403, 404, 400, 400, 400, 200, 200, 429, 200, 200, 403, 429, 200, 200, 200, 400]
+
+def sse_events(r):
+    """The stream as (event name, data) pairs, ending in "cut short" when the gateway aborted it."""
+    raw, complete = b"", True
+    try:
+        while piece := r.read(64):
+            raw += piece
+    except (http.client.HTTPException, OSError):
+        complete = False
+    events = []
+    for block in raw.decode().split("\n\n"):
+        if not block.endswith("}"):
+            continue
+        name, data = block.split("\n")
+        data = json.loads(data.removeprefix("data: "))
+        data.get("message", {}).pop("id", None)
+        events.append([name.removeprefix("event: "), data])
+    return {"events": events, "complete": complete}
 
 def call(port, key, body):
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -86,6 +150,8 @@ def call(port, key, body):
         headers["x-api-key"] = key
     try:
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/messages", data=data, headers=headers)) as r:
+            if r.headers.get("content-type") == "text/event-stream":
+                return r.status, sse_events(r), None, None
             return r.status, json.loads(r.read()), r.headers.get("x-litellm-response-cost"), r.headers.get("x-litellm-key-spend")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read()), None, None
