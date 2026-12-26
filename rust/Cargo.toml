@@ -1,35 +1,33 @@
 [package]
-name = "gateway-rust"
+name = "lite-rust"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "gateway-rust"
+name = "lite-rust"
 path = "src/main.rs"
 
 [[bin]]
-name = "mock-bedrock"
-path = "src/bin/mock_bedrock.rs"
+name = "mock-provider"
+path = "src/bin/mock_provider.rs"
 
 [[bin]]
 name = "loadgen"
 path = "src/bin/loadgen.rs"
 
 [dependencies]
-crc32fast = "1"
-futures-util = { version = "0.3", default-features = false }
-tokio-stream = "0.1"
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "json"] }
+base64 = "0.22"
 bytes = "1"
-hex = "0.4"
-rand = "0.8"
+futures-util = { version = "0.3", default-features = false }
+mimalloc = "3.7.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-ring = "0.17"
-time = { version = "0.3", features = ["formatting", "macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
-mimalloc = "3.7.3"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 opt-level = 3

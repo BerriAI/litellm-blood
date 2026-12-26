@@ -34,12 +34,11 @@ def interval(blood, rust, rounds=10000):
     diffs = sorted(statistics.median(rng.choices(blood, k=len(blood))) - statistics.median(rng.choices(rust, k=len(rust))) for _ in range(rounds))
     return diffs[int(rounds * 0.025)], diffs[int(rounds * 0.975)]
 
-print("| scenario | rate/s | cores | gateway | runs | sent | errors+dropped | log lines = ok | " + " | ".join(METRICS) + " |")
-print("|---|---|---|---|---|---|---|---|" + "---|" * len(METRICS))
+print("| scenario | rate/s | cores | gateway | runs | sent | errors+dropped | " + " | ".join(METRICS) + " |")
+print("|---|---|---|---|---|---|---|" + "---|" * len(METRICS))
 for (scenario, rate, cores, gateway), rows in sorted(cases.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3])):
     bad = sum(r["errors"] + r["dropped"] for r in rows)
-    logged = "n/a" if gateway == "direct" else ("yes" if all(r["log_success"] >= r["ok"] for r in rows) else "NO")
-    print(f"| {scenario} | {rate} | {cores or '-'} | {gateway} | {len(rows)} | {sum(r['scheduled'] for r in rows)} | {bad} | {logged} | " + " | ".join(spread([m(r) for r in rows]) for m in METRICS.values()) + " |")
+    print(f"| {scenario} | {rate} | {cores or '-'} | {gateway} | {len(rows)} | {sum(r['scheduled'] for r in rows)} | {bad} | " + " | ".join(spread([m(r) for r in rows]) for m in METRICS.values()) + " |")
 
 print("\n| scenario | rate/s | cores | metric (latencies are added ms over direct) | Blood | Rust | Blood minus Rust (95% interval) | relative | verdict |")
 print("|---|---|---|---|---|---|---|---|---|")

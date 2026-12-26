@@ -1,894 +1,693 @@
-namespace gateway
+namespace lite
 
-priv const ROUTE_MESSAGES: u32 = 1
-priv const ROUTE_HEALTH: u32 = 2
-priv const SERVICE: str = "bedrock"
+priv const R_HEALTH: u32 = 1
+priv const R_CAPABILITIES: u32 = 2
+priv const R_KEYS_LIST: u32 = 3
+priv const R_KEYS_CREATE: u32 = 4
+priv const R_KEYS_DELETE: u32 = 5
+priv const R_MESSAGES: u32 = 6
+priv const R_RESPONSES: u32 = 7
+priv const R_MODELS: u32 = 8
+priv const R_MCP: u32 = 9
+priv const R_MCP_SERVER: u32 = 12
+priv const R_LAST: u32 = 14
 
-@derive(std.Json)
-priv struct KeyConfig {
-    token_hash: str,
-    key_alias: str,
-    user_id: str,
-    team_id: str,
-    max_budget: f64,
-    models: Vec<str>,
-    blocked: bool,
+priv const PROVIDER_ANTHROPIC: u8 = 1
+priv const PROVIDER_OPENAI: u8 = 2
+
+priv const FLIGHT_ANTHROPIC_STREAM: u8 = 1
+priv const FLIGHT_ANTHROPIC: u8 = 2
+priv const FLIGHT_OPENAI_STREAM: u8 = 3
+priv const FLIGHT_OPENAI: u8 = 4
+priv const FLIGHT_MCP: u8 = 5
+
+priv struct Deployment {
+    name: str,
+    provider: u8,
+    provider_id: str,
+    upstream_model: str,
+    api_base: str,
+    api_key: str,
 }
 
-@derive(std.Json)
-priv struct ModelConfig {
-    model_name: str,
-    bedrock_model_id: str,
-    input_cost_per_token: f64,
-    output_cost_per_token: f64,
-    cache_read_input_token_cost: f64,
-    cache_creation_input_token_cost: f64,
+priv struct McpServer {
+    id: str,
+    url: str,
+    auth_name: str,
+    auth_value: str,
+    static_names: Vec<str>,
+    static_values: Vec<str>,
+    extra_headers: Vec<str>,
 }
 
-@derive(std.Json)
-priv struct Config {
-    keys: Vec<KeyConfig>,
-    models: Vec<ModelConfig>,
+priv struct State {
+    has_master: bool,
+    master_key: str,
+    model_names: Vec<str>,
+    provider_ids: Vec<str>,
+    routes: Vec<Deployment>,
+    has_wildcard: bool,
+    wildcard: Deployment,
+    mcp: Vec<McpServer>,
 }
 
-priv struct Settings {
-    upstream: str,
-    host: str,
-    aws_region: str,
-    access_key: str,
-    secret_key: str,
+priv struct ApiKey {
+    id: str,
+    has_label: bool,
+    label: str,
+    created_at: u64,
+    last_used_at: u64,
+    key: str,
 }
 
 priv struct Rejection {
     status: u16,
-    kind: str,
     message: str,
 }
 
-priv struct Usage {
-    input: u64 = 0,
-    output: u64 = 0,
-    cache_read: u64 = 0,
-    cache_write: u64 = 0,
+priv struct BadConfig {
+    detail: str,
 }
 
-priv fn reject(status: u16, kind: str, message: str) -> Rejection {
-    Rejection { status, kind: kind.clone(), message: message.clone() }
+priv fn reject(status: u16, message: str) -> Rejection {
+    Rejection { status, message: message.clone() }
 }
 
-priv fn error_response(r: Rejection) -> http.Response {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("type", "error")
-    w.key("error")
-    w.begin_object()
-        w.field_str("type", r.kind)
-        w.field_str("message", r.message)
-    w.end_object()
-    w.end_object()
-    json_response(r.status, w.finish())
+priv fn bad(detail: str) -> BadConfig {
+    BadConfig { detail: detail.clone() }
 }
 
 priv fn json_response(status: u16, move body: str) -> http.Response {
     http.Response.text(status, move body).with_header("Content-Type", "application/json")
 }
 
-pub fn hash_token(token: str) -> str {
-    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-}
-
-priv fn bearer_token(req: http.Request) -> str fails { Rejection } {
-    if req.header("x-api-key") is .Some(key) { return key.clone() }
-    if req.header("Authorization") is .Some(value) {
-        if value.starts_with("Bearer ") { return value[7..value.len()].clone() }
-    }
-    fail reject(401, "authentication_error", "missing api key")
-}
-
-priv fn find_key(config: Config, hash: str) -> u64 fails { Rejection } {
-    for i in 0..config.keys.len() {
-        if config.keys[i].token_hash == hash { return i }
-    }
-    fail reject(401, "authentication_error", "invalid api key")
-}
-
-priv fn find_model(config: Config, name: str) -> u64 fails { Rejection } {
-    for i in 0..config.models.len() {
-        if config.models[i].model_name == name { return i }
-    }
-    fail reject(404, "not_found_error", "unknown model $name")
-}
-
-priv fn authorize(key: KeyConfig, spend: f64, model: str) fails { Rejection } {
-    if key.blocked { fail reject(403, "permission_error", "key is blocked") }
-    if key.max_budget > 0.0 && spend >= key.max_budget {
-        fail reject(400, "budget_exceeded", "budget exceeded: spend $spend >= max budget ${key.max_budget}")
-    }
-    if !key.models.is_empty() && !key.models.contains(model) {
-        fail reject(403, "permission_error", "key not allowed to access model $model")
-    }
-}
-
-priv fn str_field(v: std.json.Value, name: str) -> Option<str> {
-    if v.get_view(name) is .Some(inner) { inner.as_str() } else { .None }
-}
-
-priv fn write_content_block(mut w: std.json.Writer, block: std.json.Value) fails { Rejection, std.json.Bad } {
-    let kind = str_field(block, "type") ?? ""
-    w.begin_object()
-    if kind == "text" {
-        w.field_str("text", str_field(block, "text") ?? "")
-    } else if kind == "image" {
-        let .Some(source) = block.get_view("source") else { fail reject(400, "invalid_request_error", "image block needs source") }
-        let media = str_field(source, "media_type") ?? "image/png"
-        let format = if media.starts_with("image/") { media[6..media.len()].clone() } else { media }
-        w.key("image")
-        w.begin_object()
-            w.field_str("format", format)
-            w.key("source")
-            w.begin_object()
-            w.field_str("bytes", str_field(source, "data") ?? "")
-            w.end_object()
-        w.end_object()
-    } else if kind == "tool_use" {
-        w.key("toolUse")
-        w.begin_object()
-            w.field_str("toolUseId", str_field(block, "id") ?? "")
-            w.field_str("name", str_field(block, "name") ?? "")
-            if block.get_view("input") is .Some(input) { w.field_raw("input", input.encode())? } else { w.field_raw("input", "{}")? }
-        w.end_object()
-    } else if kind == "tool_result" {
-        w.key("toolResult")
-        w.begin_object()
-            w.field_str("toolUseId", str_field(block, "tool_use_id") ?? "")
-            w.key("content")
-            w.begin_array()
-                if block.get_view("content") is .Some(content) {
-                    if content.as_str() is .Some(text) {
-                        w.begin_object()
-                        w.field_str("text", text)
-                        w.end_object()
-                    } else {
-                        for i in 0..content.len() {
-                            if content.at_view(i) is .Some(part) {
-                                w.begin_object()
-                                w.field_str("text", str_field(part, "text") ?? "")
-                                w.end_object()
-                            }
-                        }
-                    }
-                }
-            w.end_array()
-            if block.get_view("is_error") is .Some(flag) {
-                if (flag.as_bool() ?? false) { w.field_str("status", "error") }
-            }
-        w.end_object()
-    } else {
-        fail reject(400, "invalid_request_error", "unsupported content block type $kind")
-    }
-    w.end_object()
-    if block.get_view("cache_control") is .Some(_) { write_cache_point(mut w) }
-}
-
-priv fn write_cache_point(mut w: std.json.Writer) {
-    w.begin_object()
-    w.key("cachePoint")
-    w.begin_object()
-    w.field_str("type", "default")
-    w.end_object()
-    w.end_object()
-}
-
-priv fn write_content(mut w: std.json.Writer, content: std.json.Value) fails { Rejection, std.json.Bad } {
-    if content.as_str() is .Some(text) {
-        w.begin_object()
-        w.field_str("text", text)
-        w.end_object()
-        return
-    }
-    for i in 0..content.len() {
-        if content.at_view(i) is .Some(block) { write_content_block(mut w, block)? }
-    }
-}
-
-priv fn write_tool_choice(mut w: std.json.Writer, choice: std.json.Value) {
-    let kind = str_field(choice, "type") ?? "auto"
-    if kind == "none" { return }
-    w.key("toolChoice")
-    w.begin_object()
-        if kind == "tool" {
-            w.key("tool")
-            w.begin_object()
-            w.field_str("name", str_field(choice, "name") ?? "")
-            w.end_object()
-        } else if kind == "any" {
-            w.key("any")
-            w.begin_object()
-            w.end_object()
-        } else {
-            w.key("auto")
-            w.begin_object()
-            w.end_object()
-        }
-    w.end_object()
-}
-
-/// Anthropic `/v1/messages` body to a Bedrock Converse body.
-pub fn to_converse(body: std.json.Value) -> str fails { Rejection, std.json.Bad } {
-    let .Some(messages) = body.get_view("messages") else { fail reject(400, "invalid_request_error", "messages is required") }
-    let .Some(max_tokens) = body.get_view("max_tokens") else { fail reject(400, "invalid_request_error", "max_tokens is required") }
+priv fn error_response(r: Rejection) -> http.Response {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.key("messages")
-    w.begin_array()
-        for i in 0..messages.len() {
-            if messages.at_view(i) is .Some(message) {
-                w.begin_object()
-                w.field_str("role", str_field(message, "role") ?? "user")
-                let .Some(content) = message.get_view("content") else { fail reject(400, "invalid_request_error", "message content is required") }
-                w.key("content")
-                w.begin_array()
-                write_content(mut w, content)?
-                w.end_array()
-                w.end_object()
-            }
-        }
-    w.end_array()
-    if body.get_view("system") is .Some(system) {
-        w.key("system")
-        w.begin_array()
-        write_content(mut w, system)?
-        w.end_array()
-    }
-    w.key("inferenceConfig")
+    w.key("error")
     w.begin_object()
-        w.field_u64("maxTokens", max_tokens.as_u64() ?? 0)
-        if body.get_view("temperature") is .Some(t) { w.field_f64("temperature", t.as_f64() ?? 0.0) }
-        if body.get_view("top_p") is .Some(p) { w.field_f64("topP", p.as_f64() ?? 0.0) }
-        if body.get_view("stop_sequences") is .Some(stops) { w.field_raw("stopSequences", stops.encode())? }
-    w.end_object()
-    if body.get_view("tools") is .Some(tools) {
-        w.key("toolConfig")
-        w.begin_object()
-            w.key("tools")
-            w.begin_array()
-                for i in 0..tools.len() {
-                    if tools.at_view(i) is .Some(tool) {
-                        w.begin_object()
-                        w.key("toolSpec")
-                        w.begin_object()
-                            w.field_str("name", str_field(tool, "name") ?? "")
-                            if str_field(tool, "description") is .Some(d) { w.field_str("description", d) }
-                            w.key("inputSchema")
-                            w.begin_object()
-                                if tool.get_view("input_schema") is .Some(js) { w.field_raw("json", js.encode())? } else { w.field_raw("json", "{}")? }
-                            w.end_object()
-                        w.end_object()
-                        w.end_object()
-                        if tool.get_view("cache_control") is .Some(_) { write_cache_point(mut w) }
-                    }
-                }
-            w.end_array()
-            if body.get_view("tool_choice") is .Some(choice) { write_tool_choice(mut w, choice) }
-        w.end_object()
-    }
-    if body.get_view("top_k") is .Some(k) {
-        w.key("additionalModelRequestFields")
-        w.begin_object()
-        w.field_u64("top_k", k.as_u64() ?? 0)
-        w.end_object()
-    }
-    w.end_object()
-    w.finish()
-}
-
-priv fn stop_reason(reason: str) -> str {
-    match reason {
-        "max_tokens" => "max_tokens",
-        "stop_sequence" => "stop_sequence",
-        "tool_use" => "tool_use",
-        "content_filtered" => "refusal",
-        "guardrail_intervened" => "refusal",
-        _ => "end_turn",
-    }
-}
-
-priv fn u64_field(v: std.json.Value, name: str) -> u64 {
-    if v.get_view(name) is .Some(inner) { inner.as_u64() ?? 0 } else { 0 }
-}
-
-pub fn read_usage(response: std.json.Value) -> Usage {
-    let .Some(usage) = response.get_view("usage") else { return Usage {} }
-    Usage {
-        input: u64_field(usage, "inputTokens"),
-        output: u64_field(usage, "outputTokens"),
-        cache_read: u64_field(usage, "cacheReadInputTokens"),
-        cache_write: u64_field(usage, "cacheWriteInputTokens"),
-    }
-}
-
-/// Bedrock Converse response to an Anthropic `/v1/messages` response.
-pub fn from_converse(response: std.json.Value, model: str, id: str, usage: Usage) -> str fails { std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("id", id)
-    w.field_str("type", "message")
-    w.field_str("role", "assistant")
-    w.field_str("model", model)
-    w.key("content")
-    w.begin_array()
-        if response.get_view("output") is .Some(output) {
-            if output.get_view("message") is .Some(message) {
-                if message.get_view("content") is .Some(blocks) {
-                    for i in 0..blocks.len() {
-                        if blocks.at_view(i) is .Some(block) {
-                            if str_field(block, "text") is .Some(text) {
-                                w.begin_object()
-                                w.field_str("type", "text")
-                                w.field_str("text", text)
-                                w.end_object()
-                            } else if block.get_view("toolUse") is .Some(tool) {
-                                w.begin_object()
-                                w.field_str("type", "tool_use")
-                                w.field_str("id", str_field(tool, "toolUseId") ?? "")
-                                w.field_str("name", str_field(tool, "name") ?? "")
-                                if tool.get_view("input") is .Some(input) { w.field_raw("input", input.encode())? } else { w.field_raw("input", "{}")? }
-                                w.end_object()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    w.end_array()
-    w.field_str("stop_reason", stop_reason(str_field(response, "stopReason") ?? "end_turn"))
-    w.field_null("stop_sequence")
-    w.key("usage")
-    w.begin_object()
-        w.field_u64("input_tokens", usage.input)
-        w.field_u64("output_tokens", usage.output)
-        w.field_u64("cache_read_input_tokens", usage.cache_read)
-        w.field_u64("cache_creation_input_tokens", usage.cache_write)
+    w.field_str("type", "gateway_error")
+    w.field_str("message", r.message)
     w.end_object()
     w.end_object()
-    w.finish()
+    json_response(r.status, w.finish())
 }
 
-pub fn cost_of(model: ModelConfig, usage: Usage) -> f64 {
-    usage.input.to_f64() * model.input_cost_per_token
-        + usage.output.to_f64() * model.output_cost_per_token
-        + usage.cache_read.to_f64() * model.cache_read_input_token_cost
-        + usage.cache_write.to_f64() * model.cache_creation_input_token_cost
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1000000000).to_u64()
 }
 
-priv fn hmac(key: [u8], data: str) -> [u8; 32] {
-    std.crypto.hmac_sha256(key, std.bytes.of_str(data))
+priv fn hex32() -> str needs { std.sys.Random } fails { Rejection } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail reject(500, "no randomness") }
+    std.enc.hex_str(bytes)
 }
 
-/// AWS SigV4 `Authorization` header value for a JSON POST carrying `host`, `x-amz-date` and
-/// `x-amz-content-sha256` as signed headers.
-pub fn sigv4(settings: Settings, path: str, payload: str, amz_date: str) -> (str, str) {
-    let date = amz_date[0..8].clone()
-    let payload_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(payload)))
-    let canonical = "POST\n$path\n\ncontent-type:application/json\nhost:${settings.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\n\ncontent-type;host;x-amz-content-sha256;x-amz-date\n$payload_hash"
-    let scope = "$date/${settings.aws_region}/$SERVICE/aws4_request"
-    let canonical_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))
-    let to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canonical_hash"
-    let k_date = hmac(std.bytes.of_str("AWS4${settings.secret_key}"), date)
-    let k_region = hmac(k_date, settings.aws_region)
-    let k_service = hmac(k_region, SERVICE)
-    let k_signing = hmac(k_service, "aws4_request")
-    let signature = std.enc.hex_str(hmac(k_signing, to_sign))
-    ("AWS4-HMAC-SHA256 Credential=${settings.access_key}/$scope, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=$signature", payload_hash)
-}
-
-/// Percent-encodes a model id for the Converse path, twice for the canonical request as SigV4
-/// requires for non-S3 services.
-priv fn encode_segment(s: str) -> str {
-    let out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
-        if plain {
-            out.push(s[i..i + 1])
-        } else {
-            out.push("%")
-            std.enc.push_hex_in(mut out, [b], 1, .Upper)
-        }
-    }
-    out
-}
-
-priv struct Shared {
-    config: Config,
-    settings: Settings,
-}
-
-priv fn log_line(key: KeyConfig, model: ModelConfig, request_id: str, usage: Usage, cost: f64, start_ns: i64, end_ns: i64, status: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("id", request_id)
-    w.field_str("call_type", "anthropic_messages")
-    w.field_str("status", status)
-    w.field_str("model", model.model_name)
-    w.field_str("custom_llm_provider", "bedrock")
-    w.field_str("api_base_model", model.bedrock_model_id)
-    w.field_f64("startTime", start_ns.to_f64() / 1e9)
-    w.field_f64("endTime", end_ns.to_f64() / 1e9)
-    w.field_u64("prompt_tokens", usage.input + usage.cache_read + usage.cache_write)
-    w.field_u64("completion_tokens", usage.output)
-    w.field_u64("total_tokens", usage.input + usage.cache_read + usage.cache_write + usage.output)
-    w.field_u64("cache_read_input_tokens", usage.cache_read)
-    w.field_u64("cache_creation_input_tokens", usage.cache_write)
-    w.field_f64("response_cost", cost)
-    w.key("metadata")
-    w.begin_object()
-        w.field_str("user_api_key_hash", key.token_hash)
-        w.field_str("user_api_key_alias", key.key_alias)
-        w.field_str("user_api_key_user_id", key.user_id)
-        w.field_str("user_api_key_team_id", key.team_id)
-    w.end_object()
-    w.end_object()
-    let line = w.finish()
-    line.push("\n")
-    line
-}
-
-/// One streaming request between the worker that opened it and the reactor that translates its chunks.
-priv struct Flight {
-    key: u64,
-    model: u64,
-    hash: str,
-    request_id: str,
-    start_ns: i64,
-    status: u16,
-    model_name: str,
-    pending: Vec<u8>,
-    open_block: i64,
-    stop_reason: str,
-    usage: Usage,
-    finished: bool,
-}
-
-priv fn be_u32(d: [u8], at: u64) -> u64 {
-    d[at].to_u64() * 16777216 + d[at + 1].to_u64() * 65536 + d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
-}
-
-priv fn bad_frame() -> Rejection { reject(502, "api_error", "bedrock sent a malformed event stream") }
-
-/// The `:event-type` header of an AWS event stream frame's header block.
-priv fn event_type(h: [u8]) -> str fails { Rejection } {
-    let at: u64 = 0
-    let n = h.len()
-    while at < n {
-        let name_len = h[at].to_u64()
-        let name_at = at + 1
-        let kind_at = name_at + name_len
-        if kind_at >= n { fail bad_frame() }
-        let kind = h[kind_at]
-        let value_at = kind_at + 1
-        let value_len: u64 = if kind == 0u8 || kind == 1u8 { 0 }
-            else if kind == 2u8 { 1 }
-            else if kind == 3u8 { 2 }
-            else if kind == 4u8 { 4 }
-            else if kind == 5u8 || kind == 8u8 { 8 }
-            else if kind == 9u8 { 16 }
-            else if kind == 6u8 || kind == 7u8 {
-                if value_at + 2 > n { fail bad_frame() }
-                2 + h[value_at].to_u64() * 256 + h[value_at + 1].to_u64()
-            } else { fail bad_frame() }
-        if value_at + value_len > n { fail bad_frame() }
-        if kind == 7u8 {
-            let name = std.bytes.to_str(h[name_at..kind_at]) catch { _ => fail bad_frame() }
-            if name == ":event-type" {
-                return std.bytes.to_str(h[value_at + 2..value_at + value_len]) catch { _ => fail bad_frame() }
-            }
-        }
-        at = value_at + value_len
-    }
-    fail bad_frame()
-}
-
-priv fn write_sse(mut out: std.bytes.Bytes, name: str, json: str) {
-    out.push_str("event: ")
-    out.push_str(name)
-    out.push_str("\ndata: ")
-    out.push_str(json)
-    out.push_str("\n\n")
-}
-
-priv fn write_usage(mut w: std.json.Writer, usage: Usage) {
-    w.key("usage")
-    w.begin_object()
-    w.field_u64("input_tokens", usage.input)
-    w.field_u64("output_tokens", usage.output)
-    w.field_u64("cache_read_input_tokens", usage.cache_read)
-    w.field_u64("cache_creation_input_tokens", usage.cache_write)
-    w.end_object()
-}
-
-pub fn write_message_start(mut out: std.bytes.Bytes, id: str, model: str) {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("type", "message_start")
-    w.key("message")
-    w.begin_object()
-    w.field_str("id", id)
-    w.field_str("type", "message")
-    w.field_str("role", "assistant")
-    w.field_str("model", model)
-    w.key("content")
-    w.begin_array()
-    w.end_array()
-    w.field_null("stop_reason")
-    w.field_null("stop_sequence")
-    write_usage(mut w, Usage {})
-    w.end_object()
-    w.end_object()
-    write_sse(mut out, "message_start", w.finish())
-}
-
-priv fn write_block_start(mut out: std.bytes.Bytes, index: u64, tool: Option<(str, str)>) fails { std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("type", "content_block_start")
-    w.field_u64("index", index)
-    w.key("content_block")
-    w.begin_object()
-    if tool is .Some((id, name)) {
-        w.field_str("type", "tool_use")
-        w.field_str("id", id)
-        w.field_str("name", name)
-        w.field_raw("input", "{}")?
-    } else {
-        w.field_str("type", "text")
-        w.field_str("text", "")
-    }
-    w.end_object()
-    w.end_object()
-    write_sse(mut out, "content_block_start", w.finish())
-}
-
-priv fn write_block_delta(mut out: std.bytes.Bytes, index: u64, kind: str, field: str, value: str) {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("type", "content_block_delta")
-    w.field_u64("index", index)
-    w.key("delta")
-    w.begin_object()
-    w.field_str("type", kind)
-    w.field_str(field, value)
-    w.end_object()
-    w.end_object()
-    write_sse(mut out, "content_block_delta", w.finish())
-}
-
-priv fn stream_event(mut f: Flight, kind: str, payload: [u8], mut out: std.bytes.Bytes) fails { Rejection, std.json.Bad } {
-    let event = std.json.Value.parse_bytes(payload)?
-    let index = u64_field(event, "contentBlockIndex")
-    if kind == "messageStart" {
-        write_message_start(mut out, f.request_id, f.model_name)
-    } else if kind == "contentBlockStart" {
-        let .Some(start) = event.get_view("start") else { fail bad_frame() }
-        let .Some(tool) = start.get_view("toolUse") else { fail bad_frame() }
-        f.open_block = index.to_i64()
-        write_block_start(mut out, index, .Some((str_field(tool, "toolUseId") ?? "", str_field(tool, "name") ?? "")))?
-    } else if kind == "contentBlockDelta" {
-        let .Some(delta) = event.get_view("delta") else { fail bad_frame() }
-        if delta.get_view("toolUse") is .Some(tool) {
-            write_block_delta(mut out, index, "input_json_delta", "partial_json", str_field(tool, "input") ?? "")
-        } else if str_field(delta, "text") is .Some(text) {
-            if f.open_block != index.to_i64() {
-                f.open_block = index.to_i64()
-                write_block_start(mut out, index, .None)?
-            }
-            write_block_delta(mut out, index, "text_delta", "text", text)
-        }
-    } else if kind == "contentBlockStop" {
-        f.open_block = -1
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("type", "content_block_stop")
-        w.field_u64("index", index)
-        w.end_object()
-        write_sse(mut out, "content_block_stop", w.finish())
-    } else if kind == "messageStop" {
-        f.stop_reason = stop_reason(str_field(event, "stopReason") ?? "")
-    } else if kind == "metadata" {
-        f.usage = read_usage(event)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("type", "message_delta")
-        w.key("delta")
-        w.begin_object()
-        w.field_str("stop_reason", f.stop_reason)
-        w.field_null("stop_sequence")
-        w.end_object()
-        write_usage(mut w, f.usage)
-        w.end_object()
-        write_sse(mut out, "message_delta", w.finish())
-        write_sse(mut out, "message_stop", "{\"type\":\"message_stop\"}")
-        f.finished = true
-    }
-}
-
-/// Translates every complete frame in `data` and returns how many bytes it used.
-priv fn stream_frames(mut f: Flight, data: [u8], mut out: std.bytes.Bytes) -> u64 fails { Rejection, std.json.Bad } {
-    let at: u64 = 0
-    let n = data.len()
-    while n - at >= 12 {
-        let total = be_u32(data, at)
-        let headers_len = be_u32(data, at + 4)
-        if total < 16 + headers_len || be_u32(data, at + 8) != std.hash.crc32(data[at..at + 8]).to_u64() { fail bad_frame() }
-        if n - at < total { break }
-        let end = at + total
-        if be_u32(data, end - 4) != std.hash.crc32(data[at..end - 4]).to_u64() { fail bad_frame() }
-        let kind = event_type(data[at + 12..at + 12 + headers_len])?
-        stream_event(mut f, kind, data[at + 12 + headers_len..end - 4], mut out)?
-        at = end
-    }
-    at
-}
-
-/// Bedrock ConverseStream event frames to Anthropic Messages server-sent events.
-pub fn stream_feed(mut f: Flight, chunk: [u8], mut out: std.bytes.Bytes) fails { Rejection, std.json.Bad } {
-    if f.pending.len() == 0 {
-        let used = stream_frames(mut f, chunk, mut out)?
-        if used < chunk.len() { f.pending.push_bytes(chunk[used..chunk.len()]) }
-    } else {
-        let all: Vec<u8> = f.pending.clone()
-        all.push_bytes(chunk)
-        let used = stream_frames(mut f, all, mut out)?
-        let rest: Vec<u8> = []
-        rest.push_bytes(all[used..all.len()])
-        f.pending = rest
-    }
-}
-
-priv fn settle(
-    shared: Shared,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    logs: std.sync.Sink<str>,
-    f: Flight,
-    status: str,
-) needs { std.sys.Clock } {
-    let key = shared.config.keys[f.key]
-    let model = shared.config.models[f.model]
-    let cost = cost_of(model, f.usage)
-    let hash = f.hash.clone()
-    spend.with_mutex { mut m => m.insert(hash.clone(), (m.lookup(hash) ?? 0.0) + cost) }
-    let _ = logs.send(log_line(key, model, f.request_id, f.usage, cost, f.start_ns, std.time.wall_ns(), status))
-}
-
-priv fn amz_date_now() -> str needs { std.sys.Clock } {
-    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
-}
-
-priv fn serve_messages(
-    shared: Shared,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    logs: std.sync.Sink<str>,
-    flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>,
-    flight_id: u64,
-    req: http.Request,
-) -> http.Outcome
-    needs { http.Client, std.sys.Clock, std.sys.Random }
-    fails { Rejection, std.json.Bad, http.InvalidHeader }
-{
-    let start_ns = std.time.wall_ns()
-    let token = bearer_token(req)?
-    let hash = hash_token(token)
-    let key = shared.config.keys[find_key(shared.config, hash)?]
-    let body = std.json.Value.parse_bytes(req.body_bytes()) catch {
-        _ => fail reject(400, "invalid_request_error", "body is not valid JSON"),
-    }
-    let .Some(model_name) = str_field(body, "model") else { fail reject(400, "invalid_request_error", "model is required") }
-    let spent = spend.with_mutex { mut m => m.lookup(hash) ?? 0.0 }
-    authorize(key, spent, model_name)?
-    let model = shared.config.models[find_model(shared.config, model_name)?]
-    let streaming = if body.get_view("stream") is .Some(flag) { flag.as_bool() ?? false } else { false }
-    let action = if streaming { "converse-stream" } else { "converse" }
-    let payload = to_converse(body)?
-    let segment = encode_segment(model.bedrock_model_id)
-    let amz_date = amz_date_now()
-    let (authorization, payload_hash) = sigv4(shared.settings, "/model/${encode_segment(segment)}/$action", payload, amz_date)
-    let upstream = http.ClientRequest.post("${shared.settings.upstream}/model/$segment/$action")
-        .with_json_body(payload)
-        .with_header("Authorization", authorization)?
-        .with_header("x-amz-date", amz_date)?
-        .with_header("x-amz-content-sha256", payload_hash)?
-    if streaming {
-        let nonce = std.sys.Random.bytes(12) catch { _ => fail reject(500, "api_error", "no randomness") }
-        let flight = Flight {
-            key: find_key(shared.config, hash)?,
-            model: find_model(shared.config, model_name)?,
-            hash: hash.clone(),
-            request_id: "msg_${std.enc.hex_str(nonce)}",
-            start_ns,
-            status: 0,
-            model_name: model_name.clone(),
-            pending: [],
-            open_block: -1,
-            stop_reason: "end_turn",
-            usage: Usage {},
-            finished: false,
-        }
-        flights.with_mutex { mut m => m.insert(flight_id, move flight) }
-        return http.Outcome.Pipe { upstream: upstream.with_timeout(http.ClientTimeout.streaming()) }
-    }
-    let answer = http.Client.execute(upstream) catch {
-        _ => fail reject(502, "api_error", "upstream request failed"),
-    }
-    if answer.status < 200 || answer.status >= 300 {
-        fail reject(answer.status, "api_error", "bedrock returned ${answer.status}")
-    }
-    let parsed = std.json.Value.parse_bytes(answer.body)?
-    let usage = read_usage(parsed)
-    let nonce = std.sys.Random.bytes(12) catch { _ => fail reject(500, "api_error", "no randomness") }
-    let request_id = "msg_${std.enc.hex_str(nonce)}"
-    let out = from_converse(parsed, model_name, request_id, usage)?
-    let cost = cost_of(model, usage)
-    spend.with_mutex { mut m => m.insert(hash.clone(), (m.lookup(hash) ?? 0.0) + cost) }
-    let _ = logs.send(log_line(key, model, request_id, usage, cost, start_ns, std.time.wall_ns(), "success"))
-    http.Outcome.Reply(json_response(200, move out).with_header("x-litellm-response-cost", "$cost").with_header("x-litellm-key-spend", "${spent + cost}"))
-}
-
-
-priv layer Exchange.Gateway(
-    shared: std.sync.Shared<Shared>,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    logs: std.sync.Sink<str>,
-    flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>,
-): http.Exchange needs { std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(http.Method.Post, "/v1/messages", ROUTE_MESSAGES, http.BodyPlan.Worker {})?
-        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTH, http.BodyPlan.Discard)?
-    }
-
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ROUTE_HEALTH {
-            http.Outcome.Reply(http.Response.text(200u16, "ok"))
-        } else {
-            http.Outcome.Reply(http.Response.status(meta.match_status))
-        }
-    }
-
-    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let status = head.status
-        let known = flights.with_mutex { mut m =>
-            if m.remove(meta.request_id) is .Some(f) {
-                f.status = status
-                m.insert(meta.request_id, move f)
-                true
-            } else { false }
-        }
-        if known {
-            let kind = if status >= 200 && status < 300 { "text/event-stream" } else { "application/json" }
-            head.headers.set("Content-Type", kind) ?? ()
-            head.headers.set("Cache-Control", "no-cache") ?? ()
-        }
-    }
-
-    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
-        let .Some(f) = flights.with_mutex { mut m => m.remove(meta.request_id) } else {
-            return http.PullStep.Abort
-        }
-        if f.status < 200 || f.status >= 300 {
-            if !done {
-                flights.with_mutex { mut m => m.insert(meta.request_id, move f) }
-                return http.PullStep.More
-            }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("type", "error")
-            w.key("error")
-            w.begin_object()
-            w.field_str("type", "api_error")
-            w.field_str("message", "bedrock returned ${f.status}")
-            w.end_object()
-            w.end_object()
-            out.push_str(w.finish())
-            return http.PullStep.Done
-        }
-        let fed: bool = try { stream_feed(mut f, chunk, mut out)? ; true } catch { _ => false }
-        if fed && !done {
-            flights.with_mutex { mut m => m.insert(meta.request_id, move f) }
-            return http.PullStep.More
-        }
-        let clean = fed && f.finished
-        if !clean {
-            flights.with_mutex { mut m => m.insert(meta.request_id, move f) }
-            return http.PullStep.Abort
-        }
-        shared.with { s => settle(s, spend, logs, f, "success") }
-        http.PullStep.Done
-    }
-
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if (flights.with_mutex { mut m => m.remove(meta.request_id) }) is .Some(f) {
-            if f.status >= 200 && f.status < 300 { shared.with { s => settle(s, spend, logs, f, "failure") } }
-        }
-    }
-}
-
-priv layer WorkerHandler.Gateway(
-    shared: std.sync.Shared<Shared>,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    logs: std.sync.Sink<str>,
-    flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>,
-): http.WorkerHandler needs { http.Client, std.sys.Clock, std.sys.Random } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        shared.with { s =>
-            try { serve_messages(s, spend, logs, flights, meta.request_id, req)? } catch {
-                Rejection { status, kind, message } => http.Outcome.Reply(error_response(Rejection { status, kind, message })),
-                _ => http.Outcome.Reply(error_response(reject(502, "api_error", "bedrock returned invalid JSON"))),
-            }
-        }
-    }
-}
-
-priv fn write_logs(logs: std.sync.Channel<str>, path: str) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .Append) catch { _ => return }
-    let pending: Vec<str> = []
-    loop {
-        let first = logs.recv() catch { _ => break }
-        let batch = std.bytes.Bytes.new()
-        batch.push_str(first)
-        pending.clear()
-        logs.drain(mut pending)
-        for i in 0..pending.len() { batch.push_str(pending[i]) }
-        let _ = try std.sys.Fs.write_all(fd, batch.view_of())
-    }
-    let _ = try std.sys.Fs.close(move fd)
-}
+// ---- config ----
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback.clone()
 }
 
-/// Serves one reactor shard on its own `SO_REUSEPORT` listener, with its own worker pool, stream relay,
-/// and table of open streams, because `pkg/http` binds each of those to a single reactor.
+pub fn expand_env_value(value: str) -> str needs { std.sys.Env } fails { BadConfig } {
+    if !value.starts_with("os.environ/") { return value.clone() }
+    let name = value[11..value.len()].clone()
+    let .Some(found) = std.sys.Env.var(name) else { fail bad("environment variable $name is required") }
+    found
+}
+
+priv fn yaml_str(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<str> {
+    if doc.get(map, key) is .Some(node) { doc.as_str(node) } else { .None }
+}
+
+priv fn trim_slash(value: str) -> str {
+    let end = value.len()
+    while end > 0 && value[end - 1..end] == "/" { end -= 1 }
+    value[0..end].clone()
+}
+
+priv fn split_provider(model: str) -> Option<u64> {
+    for i in 0..model.len() {
+        if model[i..i + 1] == "/" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn load_models(doc: yaml.Doc, root: yaml.NodeId, mut state: State) needs { std.sys.Env } fails { BadConfig } {
+    let .Some(list) = doc.get(root, "model_list") else { return }
+    for i in 0..doc.child_count(list) {
+        let .Some(entry) = doc.at(list, i) else { continue }
+        let model_name = yaml_str(doc, entry, "model_name") ?? ""
+        if model_name.trim().len() == 0 { fail bad("model_name cannot be empty") }
+        let .Some(params) = doc.get(entry, "litellm_params") else { fail bad("config parse failed: missing litellm_params") }
+        let .Some(model) = yaml_str(doc, params, "model") else { fail bad("config parse failed: missing litellm_params.model") }
+        let .Some(slash) = split_provider(model) else {
+            fail bad("model must include provider prefix (e.g. anthropic/...), got $model")
+        }
+        let provider_id = model[0..slash].clone()
+        let upstream_model = model[slash + 1..model.len()].clone()
+        let api_key = if yaml_str(doc, params, "api_key") is .Some(raw) { expand_env_value(raw)? } else { "" }
+        if api_key.len() == 0 { fail bad("$model_name is missing litellm_params.api_key") }
+        if upstream_model.trim().len() == 0 { fail bad("model missing name after provider prefix, got $model") }
+        let provider: u8 = if provider_id == "anthropic" { PROVIDER_ANTHROPIC } else if provider_id == "openai" || provider_id == "codex" { PROVIDER_OPENAI } else {
+            fail bad("unsupported provider: $provider_id")
+        }
+        let default_base = if provider == PROVIDER_ANTHROPIC { "https://api.anthropic.com" } else { "https://api.openai.com" }
+        let api_base = if yaml_str(doc, params, "api_base") is .Some(raw) { expand_env_value(raw)? } else { default_base.clone() }
+        let deployment = Deployment {
+            name: model_name.clone(),
+            provider,
+            provider_id: provider_id.clone(),
+            upstream_model: upstream_model.clone(),
+            api_base: trim_slash(api_base),
+            api_key,
+        }
+        state.model_names.push(model_name.clone())
+        state.provider_ids.push(provider_id)
+        if model_name.ends_with("/*") && upstream_model == "*" {
+            if state.has_wildcard { fail bad("only one wildcard model route is supported") }
+            state.has_wildcard = true
+            state.wildcard = move deployment
+        } else {
+            state.routes.push(move deployment)
+        }
+    }
+}
+
+priv fn load_mcp(doc: yaml.Doc, root: yaml.NodeId, mut state: State) needs { std.sys.Env } fails { BadConfig } {
+    let .Some(servers) = doc.get(root, "mcp_servers") else { return }
+    for i in 0..doc.pair_count(servers) {
+        let .Some(key_node) = doc.at(servers, i * 2) else { continue }
+        let .Some(entry) = doc.at(servers, i * 2 + 1) else { continue }
+        let name = doc.as_str(key_node) ?? ""
+        if name.trim().len() == 0 { fail bad("mcp server name cannot be empty") }
+        let url = expand_env_value(yaml_str(doc, entry, "url") ?? "")?
+        if url.trim().len() == 0 { fail bad("$name is missing mcp_servers.url") }
+        let transport = yaml_str(doc, entry, "transport") ?? "http"
+        if transport != "http" { fail bad("$name: only 'http' transport is supported") }
+        let auth_type = yaml_str(doc, entry, "auth_type") ?? "none"
+        let raw_value = yaml_str(doc, entry, "auth_value") ?? (yaml_str(doc, entry, "authentication_token") ?? "")
+        let value = expand_env_value(raw_value)?
+        let auth_name = ""
+        let auth_value = ""
+        if auth_type == "none" {
+        } else if auth_type == "bearer_token" {
+            auth_name = "authorization"
+            auth_value = "Bearer $value"
+        } else if auth_type == "api_key" {
+            auth_name = "x-api-key"
+            auth_value = value.clone()
+        } else if auth_type == "basic" {
+            auth_name = "authorization"
+            auth_value = "Basic ${std.enc.base64_str(std.bytes.of_str(value), std.enc.Base64.Standard)}"
+        } else if auth_type == "authorization" {
+            auth_name = "authorization"
+            auth_value = value.clone()
+        } else if auth_type == "token" {
+            auth_name = "authorization"
+            auth_value = "token $value"
+        } else if auth_type == "oauth2" || auth_type == "oauth2_token_exchange" || auth_type == "aws_sigv4" {
+            fail bad("$name: auth_type '$auth_type' not yet supported")
+        } else {
+            fail bad("$name: unknown auth_type '$auth_type'")
+        }
+        if auth_name.len() > 0 && value.len() == 0 { fail bad("$name: auth_type '$auth_type' requires auth_value") }
+        let static_names: Vec<str> = []
+        let static_values: Vec<str> = []
+        if doc.get(entry, "static_headers") is .Some(headers) {
+            for j in 0..doc.pair_count(headers) {
+                let .Some(k) = doc.at(headers, j * 2) else { continue }
+                let .Some(v) = doc.at(headers, j * 2 + 1) else { continue }
+                let (.Some(hk), .Some(hv)) = (doc.as_str(k), doc.as_str(v)) else {
+                    fail bad("$name: static_headers must map strings to strings")
+                }
+                static_names.push(hk)
+                static_values.push(expand_env_value(hv)?)
+            }
+        }
+        let extra_headers: Vec<str> = []
+        if doc.get(entry, "extra_headers") is .Some(extras) {
+            for j in 0..doc.child_count(extras) {
+                let .Some(item) = doc.at(extras, j) else { continue }
+                if doc.as_str(item) is .Some(header) { extra_headers.push(header.lower()) }
+            }
+        }
+        state.mcp.push(McpServer { id: name, url, auth_name, auth_value, static_names, static_values, extra_headers })
+    }
+}
+
+pub fn load_state(raw: str) -> State needs { std.sys.Env } fails { BadConfig } {
+    let doc = yaml.parse(raw) catch { _ => fail bad("config parse failed") }
+    let .Some(root) = doc.doc_root(0) else { fail bad("model_list or mcp_servers must contain at least one entry") }
+    let state = State {
+        has_master: false,
+        master_key: "",
+        model_names: [],
+        provider_ids: [],
+        routes: [],
+        has_wildcard: false,
+        wildcard: Deployment { name: "", provider: 0, provider_id: "", upstream_model: "", api_base: "", api_key: "" },
+        mcp: [],
+    }
+    if doc.get(root, "general_settings") is .Some(settings) {
+        if yaml_str(doc, settings, "master_key") is .Some(raw_key) {
+            state.has_master = true
+            state.master_key = expand_env_value(raw_key)?
+        }
+    }
+    load_models(doc, root, mut state)?
+    load_mcp(doc, root, mut state)?
+    if state.model_names.len() == 0 && state.mcp.len() == 0 {
+        fail bad("model_list or mcp_servers must contain at least one entry")
+    }
+    state
+}
+
+// ---- routing and auth ----
+
+/// Index into `routes` for an exact match, or `routes.len()` when the wildcard route applies.
+pub fn resolve(state: State, model: str) -> u64 fails { Rejection } {
+    for i in 0..state.routes.len() {
+        if state.routes[i].name == model { return i }
+    }
+    if !state.has_wildcard { fail reject(404, "unknown model: $model") }
+    state.routes.len()
+}
+
+pub fn wildcard_model(provider_id: str, model: str) -> str {
+    let prefix = "$provider_id/"
+    if model.starts_with(prefix) { model[prefix.len()..model.len()].clone() } else { model.clone() }
+}
+
+priv fn presented_key(req: http.Request) -> Option<str> {
+    if req.header("authorization") is .Some(value) {
+        if value.starts_with("Bearer ") { return .Some(value[7..value.len()].clone()) }
+    }
+    req.header("x-api-key")
+}
+
+priv fn require_master_key(state: State, req: http.Request) fails { Rejection } {
+    if !state.has_master { return }
+    if presented_key(req) is .Some(key) {
+        if key == state.master_key { return }
+    }
+    fail reject(401, "unauthorized")
+}
+
+priv fn require_any_gateway_key(
+    state: State,
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+    req: http.Request,
+) needs { std.sys.Clock } fails { Rejection } {
+    if !state.has_master { return }
+    let .Some(presented) = presented_key(req) else { fail reject(401, "unauthorized") }
+    if presented == state.master_key { return }
+    let now = unix_now()
+    let found = keys.with_mutex { mut list =>
+        let hit = false
+        for i in 0..list.len() {
+            if list[i].key == presented {
+                list[i].last_used_at = now
+                hit = true
+            }
+        }
+        hit
+    }
+    if !found { fail reject(401, "unauthorized") }
+}
+
+// ---- LLM forwarding ----
+
+priv fn codex_forwarded_headers() -> Vec<str> {
+    ["accept", "originator", "session-id", "thread-id", "x-client-request-id", "x-codex-beta-features", "x-codex-turn-metadata", "x-codex-window-id"]
+}
+
+priv fn forward_llm(
+    state: State,
+    flights: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>,
+    flight_id: u64,
+    req: http.Request,
+    path: str,
+) -> http.Outcome fails { Rejection, http.InvalidHeader, std.json.Bad } {
+    let body = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        _ => fail reject(400, "invalid request json: body is not valid JSON"),
+    }
+    let model = ""
+    let has_model = false
+    if body.get_view("model") is .Some(inner) {
+        if inner.as_str() is .Some(name) {
+            model = name
+            has_model = true
+        }
+    }
+    if !has_model { fail reject(400, "missing model") }
+    let at = resolve(state, model)?
+    let wild = at == state.routes.len()
+    let deployment = if wild { state.wildcard } else { state.routes[at] }
+    let upstream_model = if wild { wildcard_model(deployment.provider_id, model) } else { deployment.upstream_model.clone() }
+    let stream = if body.get_view("stream") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if body is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "model" { w.field_str("model", upstream_model) } else { w.field_raw(keys[i], values[i].encode())? }
+        }
+    }
+    w.end_object()
+    let upstream = http.ClientRequest.post("${deployment.api_base}$path").with_json_body(w.finish())
+    let mode: u8 = 0
+    if deployment.provider == PROVIDER_ANTHROPIC {
+        upstream = upstream.with_header("x-api-key", deployment.api_key)?
+        upstream = upstream.with_header("anthropic-version", req.header("anthropic-version") ?? "2023-06-01")?
+        if req.header("anthropic-beta") is .Some(beta) { upstream = upstream.with_header("anthropic-beta", beta)? }
+        mode = if stream { FLIGHT_ANTHROPIC_STREAM } else { FLIGHT_ANTHROPIC }
+    } else {
+        upstream = upstream.with_header("authorization", "Bearer ${deployment.api_key}")?
+        let names = codex_forwarded_headers()
+        for i in 0..names.len() {
+            let name = names[i]
+            if req.header(name) is .Some(value) { upstream = upstream.with_header(name, value)? }
+        }
+        mode = if stream { FLIGHT_OPENAI_STREAM } else { FLIGHT_OPENAI }
+    }
+    flights.with_mutex { mut m => m.insert(flight_id, mode) }
+    http.Outcome.Pipe { upstream: upstream.with_timeout(http.ClientTimeout.streaming()) }
+}
+
+// ---- MCP forwarding ----
+
+priv fn mcp_passthrough_headers() -> Vec<str> {
+    ["accept", "content-type", "mcp-session-id", "mcp-protocol-version"]
+}
+
+pub fn is_credential_header(name: str) -> bool {
+    name == "authorization" || name == "x-api-key" || name.starts_with("x-litellm-")
+}
+
+priv fn is_passthrough(name: str) -> bool {
+    let names = mcp_passthrough_headers()
+    for i in 0..names.len() {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+/// The `server` query parameter, if present.
+pub fn query_server(query: str) -> Option<str> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= query.len() {
+        if i == query.len() || query[i..i + 1] == "&" {
+            let part = query[start..i]
+            if part.starts_with("server=") { return .Some(part[7..part.len()].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn forward_mcp(
+    state: State,
+    flights: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>,
+    flight_id: u64,
+    req: http.Request,
+    server_id: str,
+) -> http.Outcome fails { Rejection, http.InvalidHeader } {
+    let at = state.mcp.len()
+    for i in 0..state.mcp.len() {
+        if state.mcp[i].id == server_id { at = i }
+    }
+    if at == state.mcp.len() { fail reject(404, "unknown mcp server: $server_id") }
+    let server = state.mcp[at]
+    let upstream = http.ClientRequest.new(req.method(), server.url)
+    let passthrough = mcp_passthrough_headers()
+    for i in 0..passthrough.len() {
+        let name = passthrough[i]
+        if req.header(name) is .Some(value) { upstream = upstream.with_header(name, value)? }
+    }
+    for i in 0..server.extra_headers.len() {
+        let name = server.extra_headers[i]
+        if is_credential_header(name) || is_passthrough(name) { continue }
+        if req.header(name) is .Some(value) { upstream = upstream.with_header(name, value)? }
+    }
+    if server.auth_name.len() > 0 { upstream = upstream.with_header(server.auth_name, server.auth_value)? }
+    for i in 0..server.static_names.len() {
+        upstream = upstream.with_header(server.static_names[i], server.static_values[i])?
+    }
+    let body = req.body_bytes()
+    if body.len() > 0 {
+        let copy: Vec<u8> = []
+        copy.push_bytes(body)
+        upstream = upstream.with_bytes_body(move copy)
+    }
+    flights.with_mutex { mut m => m.insert(flight_id, FLIGHT_MCP) }
+    http.Outcome.Pipe { upstream: upstream.with_timeout(http.ClientTimeout.streaming()) }
+}
+
+priv fn select_mcp(state: State, req: http.Request) -> str fails { Rejection } {
+    let query = std.bytes.to_str(req.query()) catch { _ => "" }
+    if query_server(query) is .Some(server) { return server }
+    if req.header("x-litellm-mcp-server") is .Some(server) {
+        if server.trim().len() > 0 { return server }
+    }
+    if state.mcp.len() == 1 { return state.mcp[0].id.clone() }
+    fail reject(400, "mcp server selection is required")
+}
+
+// ---- management ----
+
+priv fn write_key(mut w: std.json.Writer, k: ApiKey, reveal: bool) {
+    w.begin_object()
+    w.field_str("id", k.id)
+    if k.has_label { w.field_str("label", k.label) } else { w.field_null("label") }
+    w.field_u64("created_at", k.created_at)
+    if k.last_used_at > 0 { w.field_u64("last_used_at", k.last_used_at) } else { w.field_null("last_used_at") }
+    if reveal { w.field_str("key", k.key) }
+    w.end_object()
+}
+
+priv fn str_list(mut w: std.json.Writer, name: str, items: Vec<str>) {
+    w.key(name)
+    w.begin_array()
+    for i in 0..items.len() { w.str(items[i]) }
+    w.end_array()
+}
+
+priv fn list_keys(keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>) -> http.Response {
+    let body = keys.with_mutex { mut list =>
+        // Newest first, ties by id: insertion order is already oldest first.
+        let order: Vec<u64> = []
+        for i in 0..list.len() { order.push(i) }
+        for i in 1..order.len() {
+            let j = i
+            while j > 0 {
+                let a = list[order[j - 1]]
+                let b = list[order[j]]
+                let swap = b.created_at > a.created_at || (b.created_at == a.created_at && b.id < a.id)
+                if !swap { break }
+                order.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("keys")
+        w.begin_array()
+        for i in 0..order.len() { write_key(mut w, list[order[i]], false) }
+        w.end_array()
+        w.end_object()
+        w.finish()
+    }
+    json_response(200, move body)
+}
+
+priv fn create_key(
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Rejection } {
+    let body = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        _ => fail reject(400, "invalid request json: body is not valid JSON"),
+    }
+    let label = ""
+    if body.get_view("label") is .Some(inner) {
+        if inner.as_str() is .Some(text) { label = text.trim().clone() }
+    }
+    let record = ApiKey {
+        id: "key_${hex32()?}",
+        has_label: label.len() > 0,
+        label,
+        created_at: unix_now(),
+        last_used_at: 0,
+        key: "sk-${hex32()?}${hex32()?}",
+    }
+    let w = std.json.Writer.new()
+    write_key(mut w, record, true)
+    keys.with_mutex { mut list => list.push(move record) }
+    json_response(201, w.finish())
+}
+
+priv fn delete_key(keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>, id: str) -> http.Response {
+    let removed = keys.with_mutex { mut list =>
+        let hit = false
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].id == id {
+                let _ = try list.remove(i)
+                hit = true
+            } else { i += 1 }
+        }
+        hit
+    }
+    http.Response.empty(if removed { 204u16 } else { 404u16 })
+}
+
+priv fn models_response(state: State) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("object", "list")
+    w.key("data")
+    w.begin_array()
+    for i in 0..state.model_names.len() {
+        w.begin_object()
+        w.field_str("id", state.model_names[i])
+        w.field_str("object", "model")
+        w.field_str("owned_by", "litellm")
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json_response(200, w.finish())
+}
+
+priv fn capabilities_response(state: State) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("gateway", "litellm-rust")
+    str_list(mut w, "providers", state.provider_ids)
+    str_list(mut w, "models", state.model_names)
+    let endpoints: Vec<str> = ["/v1/messages", "/v1/responses", "/v1/models", "/mcp", "/mcp/{server_id}", "/api/keys", "/api/capabilities"]
+    str_list(mut w, "endpoints", endpoints)
+    let names: Vec<str> = []
+    for i in 0..state.mcp.len() { names.push(state.mcp[i].id.clone()) }
+    str_list(mut w, "mcp_servers", names)
+    w.end_object()
+    json_response(200, w.finish())
+}
+
+priv fn dispatch(
+    state: State,
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+    flights: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome needs { std.sys.Clock, std.sys.Random } fails { Rejection, http.InvalidHeader, std.json.Bad } {
+    let route = meta.route_id
+    if route == R_HEALTH { return http.Outcome.Reply(json_response(200, "{\"status\":\"ok\"}")) }
+    if route == R_RESPONSES {
+        require_master_key(state, req)?
+        return forward_llm(state, flights, meta.request_id, req, "/v1/responses")?
+    }
+    if route < R_HEALTH || route > R_LAST { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
+    require_any_gateway_key(state, keys, req)?
+    if route == R_MESSAGES { return forward_llm(state, flights, meta.request_id, req, "/v1/messages")? }
+    if route >= R_MCP && route < R_MCP_SERVER { return forward_mcp(state, flights, meta.request_id, req, select_mcp(state, req)?)? }
+    if route >= R_MCP_SERVER { return forward_mcp(state, flights, meta.request_id, req, req.param(0) ?? "")? }
+    if route == R_MODELS { return http.Outcome.Reply(models_response(state)) }
+    if route == R_CAPABILITIES { return http.Outcome.Reply(capabilities_response(state)) }
+    if route == R_KEYS_LIST { return http.Outcome.Reply(list_keys(keys)) }
+    if route == R_KEYS_CREATE { return http.Outcome.Reply(create_key(keys, req)?) }
+    http.Outcome.Reply(delete_key(keys, req.param(0) ?? ""))
+}
+
+priv fn keep_header(mode: u8, name: str) -> bool {
+    let lower = name.lower()
+    if lower == "content-type" { return true }
+    if mode == FLIGHT_MCP { return lower == "mcp-session-id" || lower == "mcp-protocol-version" }
+    if mode == FLIGHT_ANTHROPIC || mode == FLIGHT_ANTHROPIC_STREAM { return lower == "request-id" }
+    lower == "x-request-id"
+}
+
+priv layer Exchange.Lite(
+    state: std.sync.Shared<State>,
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+    flights: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>,
+): http.Exchange needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/health", R_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/api/capabilities", R_CAPABILITIES, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/api/keys", R_KEYS_LIST, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/api/keys", R_KEYS_CREATE, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Delete, "/api/keys/{id}", R_KEYS_DELETE, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/v1/messages", R_MESSAGES, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Post, "/v1/responses", R_RESPONSES, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Get, "/v1/models", R_MODELS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/mcp", R_MCP, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Post, "/mcp", R_MCP + 1, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Delete, "/mcp", R_MCP + 2, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Get, "/mcp/{server_id}", R_MCP_SERVER, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Post, "/mcp/{server_id}", R_MCP_SERVER + 1, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Delete, "/mcp/{server_id}", R_MCP_SERVER + 2, http.BodyPlan.Buffer {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        state.with { s =>
+            try { dispatch(s, keys, flights, meta, req)? } catch {
+                Rejection { status, message } => http.Outcome.Reply(error_response(Rejection { status, message })),
+                _ => http.Outcome.Reply(error_response(reject(400, "invalid request header"))),
+            }
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let .Some(mode) = flights.with_mutex { mut m => m.remove(meta.request_id) } else { return }
+        let drop: Vec<str> = []
+        let entries = head.headers.entries()
+        for i in 0..entries.len() {
+            if !keep_header(mode, entries[i].name) { drop.push(entries[i].name.clone()) }
+        }
+        for i in 0..drop.len() { head.headers.remove(drop[i]) }
+        if mode == FLIGHT_ANTHROPIC_STREAM || mode == FLIGHT_OPENAI_STREAM {
+            head.headers.set("content-type", "text/event-stream") ?? ()
+        } else if !head.headers.contains("content-type") {
+            head.headers.set("content-type", "application/json") ?? ()
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = flights.with_mutex { mut m => m.remove(meta.request_id) }
+    }
+}
+
+/// Serves one reactor shard on its own `SO_REUSEPORT` listener with its own upstream relay and
+/// table of open flights, because `pkg/http` binds each of those to a single reactor.
 priv fn run_reactor(
     port: u16,
-    workers: u64,
     streams: u64,
-    shared: std.sync.Shared<Shared>,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    sink: std.sync.Sink<str>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.WorkerHandler, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    state: std.sync.Shared<State>,
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
     let pipe = http.PipeConfig {
         client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
         max_in_flight: streams,
     }
     try {
-        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 4096 }, workers })?
-        defer pool.release()
         let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, reuseport: true, max_conns: streams + 4096 })?
         defer handle.release()
-        let flights = std.sync.Shared.new_mutex(Map.new<u64, Flight>())
+        let flights = std.sync.Shared.new_mutex(Map.new<u64, u8>())
         defer flights.release_mutex()
-        provide { WorkerHandler.Gateway(shared, spend, sink, flights), Exchange.Gateway(shared, spend, sink, flights) } {
-            scope {
-            let work = fork { pool.run() }
-            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { http.PipeLane.Live(pipe) } {
-                    try {
-                        srv.run()?
-                        ""
-                    } catch {
-                        std.sys.IoError { kind, .. } => "$kind",
-                        _ => "two routes conflict",
-                    }
+        provide { Exchange.Lite(state, keys, flights) } {
+            provide { http.PipeLane.Live(pipe) } {
+                try {
+                    srv.run()?
+                    ""
+                } catch {
+                    std.sys.IoError { kind, .. } => "$kind",
+                    _ => "two routes conflict",
                 }
-            }
-            pool.close()
-            work.join_ok()
-            ended
             }
         }
     } catch {
         std.sys.IoError { kind, .. } => "$kind",
-        http.WorkerLimitExceeded { requested, limit } => "$requested workers requested, limit is $limit",
     }
 }
 
@@ -896,16 +695,14 @@ priv fn run_reactor(
 priv fn run_reactors(
     count: u64,
     port: u16,
-    workers: u64,
     streams: u64,
-    shared: std.sync.Shared<Shared>,
-    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
-    sink: std.sync.Sink<str>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.WorkerHandler, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
-    if count <= 1 { return run_reactor(port, workers, streams, shared, spend, sink) }
+    state: std.sync.Shared<State>,
+    keys: std.sync.Shared<std.sync.Mutex<Vec<ApiKey>>>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    if count <= 1 { return run_reactor(port, streams, state, keys) }
     scope {
-        let sibling = fork { run_reactor(port, workers, streams, shared, spend, sink) }
-        let rest = run_reactors(count - 1, port, workers, streams, shared, spend, sink)
+        let sibling = fork { run_reactor(port, streams, state, keys) }
+        let rest = run_reactors(count - 1, port, streams, state, keys)
         let own = sibling.join_ok()
         if rest.len() > 0 { rest } else { own }
     }
@@ -914,8 +711,8 @@ priv fn run_reactors(
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { http.DnsLookup, std.tasks.PoolTasks } {
         try { run()? ; 0 } catch {
-            http.WorkerLimitExceeded { requested, limit } => {
-                std.sys.Stdio.eprintln("gateway: WORKERS=$requested is above this machine's limit of $limit")
+            BadConfig { detail } => {
+                std.sys.Stdio.eprintln("gateway: failed to start: invalid config: $detail")
                 2
             },
             std.sys.IoError { kind, .. } => {
@@ -923,7 +720,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 2
             },
             _ => {
-                std.sys.Stdio.eprintln("gateway: failed to start: bad config or environment")
+                std.sys.Stdio.eprintln("gateway: failed to start: bad environment")
                 2
             },
         }
@@ -932,47 +729,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 priv fn run()
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, http.RouteConflict, http.WorkerLimitExceeded, std.Overflow }
+    fails { std.sys.IoError, std.Malformed, BadConfig, std.Overflow }
 {
-    let config: Config = std.json.decode<Config>(std.sys.Fs.read_text(env_or("GATEWAY_CONFIG", "config.json"))?)?
-    let upstream = env_or("BEDROCK_BASE_URL", "http://127.0.0.1:9000")
-    let trimmed = if upstream.ends_with("/") { upstream[0..upstream.len() - 1].clone() } else { upstream }
-    let host = if trimmed.starts_with("https://") { trimmed[8..trimmed.len()].clone() } else if trimmed.starts_with("http://") { trimmed[7..trimmed.len()].clone() } else { fail std.Malformed { at: 0 } }
-    let settings = Settings {
-        upstream: trimmed,
-        host,
-        aws_region: env_or("AWS_REGION", "us-east-1"),
-        access_key: env_or("AWS_ACCESS_KEY_ID", ""),
-        secret_key: env_or("AWS_SECRET_ACCESS_KEY", ""),
-    }
-    let port = std.num.parse_u64(env_or("PORT", "8080"))?.to_u16()
-    let workers = std.num.parse_u64(env_or("WORKERS", "0"))?
-    let log_path = env_or("LOG_FILE", "requests.jsonl")
-    let shared = std.sync.Shared.new(Shared { config, settings })
-    defer shared.release()
-    let spend = std.sync.Shared.new_mutex(Map.new<str, f64>())
-    defer spend.release_mutex()
-    let logs = std.sync.Channel.unbounded<str>()
-    defer logs.release()
-    let sink = logs.sink()
-    defer sink.release()
-    let flights = std.sync.Shared.new_mutex(Map.new<u64, Flight>())
-    defer flights.release_mutex()
+    let loaded = load_state(std.sys.Fs.read_text(env_or("GATEWAY_CONFIG", "config.yaml"))?)?
+    let port = std.num.parse_u64(env_or("PORT", "4000"))?.to_u16()
     let streams = std.num.parse_u64(env_or("MAX_STREAMS", "16384"))?
     let reactors = std.num.parse_u64(env_or("REACTORS", "1"))?
+    let state = std.sync.Shared.new(move loaded)
+    defer state.release()
+    let keys = std.sync.Shared.new_mutex(Vec.new<ApiKey>())
+    defer keys.release_mutex()
+    let flights = std.sync.Shared.new_mutex(Map.new<u64, u8>())
+    defer flights.release_mutex()
     std.sys.Stdio.eprintln("gateway: listening on 127.0.0.1:$port with $reactors reactors")
     let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     provide { http.Client.Reactor(client) } {
-        provide { http.SseHub.None, WorkerHandler.Gateway(shared, spend, sink, flights) } {
-            let fault: str = scope {
-                let writer = fork { write_logs(logs, log_path) }
-                let ended: str = provide { Exchange.Gateway(shared, spend, sink, flights), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None } {
-                    run_reactors(reactors, port, workers, streams, shared, spend, sink)
-                }
-                logs.close()
-                writer.join_ok()
-                ended
-            }
+        provide { http.SseHub.None, Exchange.Lite(state, keys, flights), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None } {
+            let fault = run_reactors(reactors, port, streams, state, keys)
             if fault.len() > 0 { std.sys.Stdio.eprintln("gateway: stopped: $fault") }
         }
     }

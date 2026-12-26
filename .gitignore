@@ -3,5 +3,4 @@
 /*.jsonl
 /blood/*.jsonl
 bench/huge.json
-/gateway/rust/target/
 __pycache__/
