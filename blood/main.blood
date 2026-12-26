@@ -846,6 +846,71 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback.clone()
 }
 
+/// Serves one reactor shard on its own `SO_REUSEPORT` listener, with its own worker pool, stream relay,
+/// and table of open streams, because `pkg/http` binds each of those to a single reactor.
+priv fn run_reactor(
+    port: u16,
+    workers: u64,
+    streams: u64,
+    shared: std.sync.Shared<Shared>,
+    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
+    sink: std.sync.Sink<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.WorkerHandler, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: streams,
+    }
+    try {
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 4096 }, workers })?
+        defer pool.release()
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, reuseport: true, max_conns: streams + 4096 })?
+        defer handle.release()
+        let flights = std.sync.Shared.new_mutex(Map.new<u64, Flight>())
+        defer flights.release_mutex()
+        provide { WorkerHandler.Gateway(shared, spend, sink, flights), Exchange.Gateway(shared, spend, sink, flights) } {
+            scope {
+            let work = fork { pool.run() }
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { http.PipeLane.Live(pipe) } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind",
+                        _ => "two routes conflict",
+                    }
+                }
+            }
+            pool.close()
+            work.join_ok()
+            ended
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => "$kind",
+        http.WorkerLimitExceeded { requested, limit } => "$requested workers requested, limit is $limit",
+    }
+}
+
+/// Runs `count` reactor shards, one per thread, and returns the first fault any of them reported.
+priv fn run_reactors(
+    count: u64,
+    port: u16,
+    workers: u64,
+    streams: u64,
+    shared: std.sync.Shared<Shared>,
+    spend: std.sync.Shared<std.sync.Mutex<Map<str, f64>>>,
+    sink: std.sync.Sink<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerLane, http.SseHub, http.WorkerHandler, http.Client, http.PipeLane, http.Ticker, http.Exchange, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    if count <= 1 { return run_reactor(port, workers, streams, shared, spend, sink) }
+    scope {
+        let sibling = fork { run_reactor(port, workers, streams, shared, spend, sink) }
+        let rest = run_reactors(count - 1, port, workers, streams, shared, spend, sink)
+        let own = sibling.join_ok()
+        if rest.len() > 0 { rest } else { own }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { http.DnsLookup, std.tasks.PoolTasks } {
         try { run()? ; 0 } catch {
@@ -894,34 +959,16 @@ priv fn run()
     let flights = std.sync.Shared.new_mutex(Map.new<u64, Flight>())
     defer flights.release_mutex()
     let streams = std.num.parse_u64(env_or("MAX_STREAMS", "16384"))?
-    let pipe = http.PipeConfig {
-        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
-        max_in_flight: streams,
-    }
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 4096 }, workers })?
-    defer pool.release()
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: streams + 4096 })?
-    defer handle.release()
-    std.sys.Stdio.eprintln("gateway: listening on 127.0.0.1:${srv.port()}")
+    let reactors = std.num.parse_u64(env_or("REACTORS", "1"))?
+    std.sys.Stdio.eprintln("gateway: listening on 127.0.0.1:$port with $reactors reactors")
     let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     provide { http.Client.Reactor(client) } {
         provide { http.SseHub.None, WorkerHandler.Gateway(shared, spend, sink, flights) } {
             let fault: str = scope {
                 let writer = fork { write_logs(logs, log_path) }
-                let work = fork { pool.run() }
-                let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                    provide { Exchange.Gateway(shared, spend, sink, flights), http.Ticker.None, http.PipeLane.Live(pipe) } {
-                        try {
-                            srv.run()?
-                            ""
-                        } catch {
-                            std.sys.IoError { kind, .. } => "$kind",
-                            _ => "two routes conflict",
-                        }
-                    }
+                let ended: str = provide { Exchange.Gateway(shared, spend, sink, flights), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None } {
+                    run_reactors(reactors, port, workers, streams, shared, spend, sink)
                 }
-                pool.close()
-                work.join_ok()
                 logs.close()
                 writer.join_ok()
                 ended

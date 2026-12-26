@@ -1,4 +1,5 @@
 /bin/
 /rust/target/
-*.jsonl
+/*.jsonl
+/blood/*.jsonl
 bench/huge.json

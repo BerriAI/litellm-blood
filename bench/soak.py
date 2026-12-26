@@ -34,7 +34,7 @@ for gw, (cpus, port, mock_port) in SIDES.items():
     mock = subprocess.Popen(["taskset", "-c", "6-7", "bin/mock-bedrock"], cwd=ROOT, env={**os.environ, "PORT": str(mock_port), "DELAY_MS": "1000", "CHUNK_GAP_MS": "20", "STREAM_CHUNKS": "100"})
     log = f"/tmp/soak-{gw}.jsonl"
     open(log, "w").close()
-    env = {**os.environ, "PORT": str(port), "WORKERS": "2", "LOG_FILE": log, "GATEWAY_CONFIG": os.path.join(ROOT, "config.json"), "BEDROCK_BASE_URL": f"http://127.0.0.1:{mock_port}",
+    env = {**os.environ, "PORT": str(port), "WORKERS": "2", "REACTORS": "2", "LOG_FILE": log, "GATEWAY_CONFIG": os.path.join(ROOT, "config.json"), "BEDROCK_BASE_URL": f"http://127.0.0.1:{mock_port}",
            "AWS_ACCESS_KEY_ID": "AKIDBENCH", "AWS_SECRET_ACCESS_KEY": "bench-secret", "AWS_REGION": "us-east-1"}
     procs[gw] = (subprocess.Popen(["taskset", "-c", cpus, f"bin/gateway-{gw}"], cwd=ROOT, env=env, stderr=subprocess.DEVNULL), mock)
 time.sleep(1)

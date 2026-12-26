@@ -44,7 +44,7 @@ bench/soak.py              # 10 minute soak of both gateways
 bench/run.sh               # the older closed-loop wrk benchmark, non-streaming
 ```
 
-To run one gateway by hand, start `bin/mock-bedrock` (`PORT`, `DELAY_MS`, `CHUNK_GAP_MS`, `STREAM_CHUNKS`) and then `bin/gateway-blood` or `bin/gateway-rust`. Both read `PORT`, `WORKERS`, `GATEWAY_CONFIG`, `BEDROCK_BASE_URL`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `LOG_FILE`. The keys in `config.json` are the SHA-256 of `bench-key`, `tiny-budget-key`, and `blocked-key`.
+To run one gateway by hand, start `bin/mock-bedrock` (`PORT`, `DELAY_MS`, `CHUNK_GAP_MS`, `STREAM_CHUNKS`) and then `bin/gateway-blood` or `bin/gateway-rust`. `gateway-blood` also reads `REACTORS` (reactor threads, default 1), and its `WORKERS` is blocking worker threads per reactor. Both read `PORT`, `WORKERS`, `GATEWAY_CONFIG`, `BEDROCK_BASE_URL`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `LOG_FILE`. The keys in `config.json` are the SHA-256 of `bench-key`, `tiny-budget-key`, and `blocked-key`.
 
 Unit tests run with `blood test` in `blood/` and `cargo test` in `rust/`.
 
@@ -67,9 +67,15 @@ This is the plan the benchmark was built around.
 
 ### Setup
 
-One 8 vCPU Intel Xeon VM with 31 GB of RAM (Linux 6.8, Blood 0.0.23 with clang 18.1.8, rustc 1.101.0). Gateway on cores 0 to 3 (or the first 1 or 2 of them), load generator on cores 4 and 5, mock on cores 6 and 7. Each run starts a fresh gateway. Both gateways get as many worker threads as cores. Blood also has one reactor thread, pinned to the same cores.
+One 8 vCPU Intel Xeon VM with 31 GB of RAM (Linux 6.8, Blood 0.0.23 with clang 18.1.8, rustc 1.101.0). Gateway on cores 0 to 3 (or the first 1 or 2 of them), load generator on cores 4 and 5, mock on cores 6 and 7. Each run starts a fresh gateway. Rust gets as many Tokio worker threads as cores. Blood gets one reactor thread per core, plus one blocking worker thread per reactor that streaming does not use. All of them are pinned to the same cores.
 
 Every number below comes from `bench/results.jsonl`, `bench/soak.json`, and `bench/wrk-results.tsv`. `bench/RESULTS.md` has the full tables.
+
+### Blood runs one reactor per core
+
+The first version of the Blood gateway ran a single `pkg/http` reactor, so every stream was relayed on one thread and the 4 worker threads sat idle (one thread at 93% of a core in `top -H`). That was this POC's wiring, and Blood has no such limit. `pkg/http` binds a worker pool, a stream relay, and a reactor to each other one to one, and scales by running several reactors on `SO_REUSEPORT` listeners. The gateway now starts `REACTORS` of them, each with its own listener, worker pool, relay, and table of open streams, and the benchmark sets `REACTORS` to the number of cores. With 4 reactors the same load spreads over 4 threads at 35% to 45% of a core each.
+
+Everything below was rerun with that change. The single-reactor numbers are kept in `bench/results-one-reactor.jsonl`, and the last section says what moved.
 
 ### Streaming at a fixed rate
 
@@ -77,92 +83,114 @@ Every number below comes from `bench/results.jsonl`, `bench/soak.json`, and `ben
 
 | Cores | Metric | Blood | Rust | 95% interval | Winner |
 |---|---|---|---|---|---|
-| 4 | Time to first byte, p50 | 17.7 | 0.5 | +10.5 to +37.8 | Rust |
-| 4 | Time to first byte, p99 | 104.8 | 4.3 | +80.7 to +140.5 | Rust |
-| 4 | Whole stream, p50 | 36.0 | 6.6 | +1.4 to +88.4 | Rust |
-| 4 | Whole stream, p99 | 104.4 | 16.9 | +25.0 to +161.3 | Rust |
-| 4 | CPU ms per request | 2.8 | 2.5 | +0.0 to +0.5 | Rust |
-| 4 | Peak memory, MB | 83 | 279 | -199 to -194 | Blood |
-| 2 | Time to first byte, p50 | 9.7 | 0.6 | +5.2 to +12.9 | Rust |
-| 2 | Time to first byte, p99 | 85.3 | 11.6 | +51.3 to +91.7 | Rust |
-| 2 | Whole stream, p99 | 63.9 | 30.0 | -0.8 to +68.1 | Not shown |
-| 2 | CPU ms per request | 2.6 | 2.2 | +0.2 to +0.5 | Rust |
-| 1 | Time to first byte, p50 | 11.7 | 2.2 | +4.4 to +16.2 | Rust |
-| 1 | Time to first byte, p99 | 93.8 | 56.5 | -28.5 to +82.9 | Not shown |
-| 1 | Whole stream, p99 | 84.8 | 41.3 | -38.7 to +80.9 | Not shown |
-| 1 | CPU ms per request | 2.3 | 2.0 | +0.3 to +0.5 | Rust |
+| 4 | Time to first byte, p50 | 0.7 | 0.4 | +0.0 to +0.5 | Rust |
+| 4 | Time to first byte, p99 | 8.9 | 5.2 | -13.0 to +14.0 | Not shown |
+| 4 | Whole stream, p50 | 6.4 | -5.0 | -2.4 to +15.0 | Not shown |
+| 4 | Whole stream, p99 | -1.3 | 16.1 | -46.3 to +51.7 | Not shown |
+| 4 | CPU ms per request | 3.3 | 2.3 | +0.5 to +1.2 | Rust |
+| 4 | Peak memory, MB | 96 | 279 | -185 to -179 | Blood |
+| 2 | Time to first byte, p50 | 1.5 | 0.3 | +0.6 to +1.5 | Rust |
+| 2 | Time to first byte, p99 | 14.7 | 1.5 | +5.4 to +25.6 | Rust |
+| 2 | Whole stream, p99 | -5.8 | -18.6 | -22.0 to +100.3 | Not shown |
+| 2 | CPU ms per request | 3.0 | 2.0 | +0.8 to +1.1 | Rust |
+| 1 | Time to first byte, p50 | 8.9 | 1.9 | +3.3 to +18.8 | Rust |
+| 1 | Time to first byte, p99 | 111.1 | 70.0 | -33.4 to +107.7 | Not shown |
+| 1 | Whole stream, p99 | 87.5 | 62.5 | -62.9 to +129.7 | Not shown |
+| 1 | CPU ms per request | 2.3 | 1.9 | +0.3 to +0.6 | Rust |
 
-Per-chunk overhead can be read from the two latency rows. The whole stream is 100 frames, and at 4 cores Blood finishes it 36 ms later than the mock at the median where Rust finishes 6.6 ms later. About half of Blood's delay is already there at the first byte. CPU per frame is 28 microseconds for Blood and 25 for Rust, including the request's share of parsing and signing.
+A negative number means the run finished slightly ahead of the direct baseline, which is noise of a few milliseconds on a 3.3 second stream. Per-chunk overhead is the whole-stream row. Over 100 frames neither gateway adds a delay that can be told apart from the other at 2 or 4 cores. CPU per frame is 33 microseconds for Blood and 23 for Rust at 4 cores, including the request's share of parsing and signing.
 
 ### More streams in flight
 
-400 requests per second, 2 seconds to the first token, then 100 frames 80 ms apart, so about 4,000 streams are open for 10 seconds each. 4 cores, 3 runs of 15 seconds, zero errors.
+2 seconds to the first token, then 100 frames 80 ms apart, so each stream is open for 10 seconds. 4 cores, 3 runs of 15 seconds, zero errors.
 
-| Metric | Blood | Rust | 95% interval | Winner |
-|---|---|---|---|---|
-| Time to first byte added, p50 | 164.5 ms | 0.8 ms | +151.5 to +170.1 | Rust |
-| Time to first byte added, p99 | 471.2 ms | 10.7 ms | +426.3 to +481.4 | Rust |
-| Whole stream added, p99 | 453.8 ms | 50.3 ms | +270.7 to +483.5 | Rust |
-| CPU ms per request | 2.9 | 3.4 | -0.6 to -0.1 | Blood |
-| Peak memory | 193 MB | 614 MB | | Blood |
+| Open streams | Metric | Blood | Rust | 95% interval | Winner |
+|---|---|---|---|---|---|
+| 4,000 (400 per second) | Time to first byte added, p50 | 0.8 ms | 0.2 ms | +0.3 to +0.6 | Rust |
+| 4,000 | Time to first byte added, p99 | 5.2 ms | 1.8 ms | -7.8 to +10.8 | Not shown |
+| 4,000 | Whole stream added, p99 | -6.1 ms | 15.3 ms | -34.5 to +13.9 | Not shown |
+| 4,000 | CPU ms per request | 4.4 | 2.6 | +1.3 to +2.0 | Rust |
+| 4,000 | Peak memory | 193 MB | 611 MB | -426 to -411 | Blood |
+| 8,000 (800 per second) | Time to first byte added, p50 | 2.6 ms | 0.6 ms | +0.9 to +3.3 | Rust |
+| 8,000 | Time to first byte added, p99 | 59.9 ms | 63.9 ms | -170.6 to +92.1 | Not shown |
+| 8,000 | Whole stream added, p99 | 174.5 ms | 135.8 ms | -264.4 to +185.4 | Not shown |
+| 8,000 | CPU ms per request | 3.8 | 2.7 | +0.9 to +1.5 | Rust |
+| 8,000 | Peak memory | 363 MB | 1,202 MB | -851 to -835 | Blood |
 
-Blood's delay grows with the number of open streams, from about 18 ms at 1,200 to about 165 ms at 4,000. During this scenario one Blood thread sat at 93% of a core and its 4 workers were nearly idle. `pkg/http` relays every stream on a single reactor thread, so Blood's streaming path does not use the other cores, however many it is given. Rust spread the same work across its threads.
+Blood's added time to first byte no longer grows with the number of open streams the way it did on one reactor. Rust is ahead at the median by 0.6 to 2 ms, and the tails cannot be told apart.
 
 ### Capacity with an instant upstream
 
-No upstream delay and no gap between frames, so the gateway is the only thing slowing a request down. 4 cores, 3 runs of 6 seconds per rate, same body mix. p99 is for the whole stream, in milliseconds added over the mock.
+No upstream delay and no gap between frames, so the gateway is the only thing slowing a request down. 4 cores, 3 runs of 6 seconds per rate, same body mix. p99 is for the whole stream, in milliseconds added over the mock, with the 95% interval on Blood minus Rust.
 
-| Rate per second | Blood p99 | Rust p99 | Blood errors | Rust errors | Blood CPU ms per request | Rust CPU ms per request |
-|---|---|---|---|---|---|---|
-| 1,000 | 4.7 | 1.8 | 0 | 0 | 0.7 | 1.5 |
-| 2,000 | 112 | 9.5 | 0 | 0 | 0.6 | 1.3 |
-| 3,000 | 312 (runs ranged from 21 to 1,639) | 526 (runs ranged from 0 to 7,610) | 0 | 0 | 0.6 | 1.2 |
-| 4,000 | 2,172 | 8,352 | 0 | 0 | 0.5 | 1.0 |
-| 6,000 | 11,820 | 24,384 | 140 of 108,000 | 25,017 of 108,000 | | |
+| Rate per second | Blood p99 | Rust p99 | Interval | Blood errors | Rust errors | Blood CPU ms per request | Rust CPU ms per request |
+|---|---|---|---|---|---|---|---|
+| 1,000 | 0.0 | 0.7 | -43 to +39 | 0 | 0 | 0.7 | 1.5 |
+| 2,000 | 1.3 | 13.4 | -67 to -0.1 | 0 | 0 | 0.6 | 1.2 |
+| 3,000 | 3.8 | 59.0 | -5,761 to +15 | 0 | 0 | 0.6 | 1.0 |
+| 4,000 | -6.0 | 7,521 | -7,728 to -5,386 | 0 | 0 | 0.6 | 1.0 |
+| 6,000 | 3.6 | 16,608 | -26,062 to -12,848 | 0 | 13,543 of 108,000 | 0.5 | 0.6 |
+| 8,000 | 84.3 | 34,232 | -36,259 to -25,887 | 0 | 80,346 of 144,000 | 0.4 | 0.5 |
 
-Rust holds a 10 ms p99 at 2,000 per second and Blood does not hold it past 1,000. Both stop keeping up near 3,000 per second, where runs of the same case differ by more than the gap between the gateways. Past that point Blood degrades more gently, with shorter queues, far fewer failed requests, and about 400 MB against 1.6 GB of memory. Blood spends about half the CPU per request that Rust does on this fast path, so its limit is the single reactor thread and Rust's is total CPU.
+Blood sustains 8,000 short streams per second on 4 cores with no errors and under 100 ms added at p99. Rust keeps up to 3,000 and falls behind at 4,000, where it needs a full core-millisecond per request and 4 cores are all it has. Blood spends about half the CPU per request on this path. Memory at 4,000 per second is 33 MB for Blood and 1,570 MB for Rust, because Rust is queueing. The Rust gateway was not profiled for this case, so part of this gap may be recoverable (see the limits).
 
 ### Non-streaming, 1 second upstream
 
-Blood holds a worker thread for each non-streaming call, so here it gets 190 workers on the same 4 cores, which is the most one pool allowed on this machine. 3 runs of 10 seconds.
+Blood holds a worker thread for each non-streaming call. Here it gets 47 workers on each of 4 reactors, 188 in total on the same 4 cores, close to the 190 one pool allowed on this machine. 3 runs of 10 seconds.
 
 | Rate per second | Blood | Rust |
 |---|---|---|
-| 150 | 0 errors, 0.8 ms added at p50, 8.1 ms at p99 | 0 errors, 0.6 ms added at p50, 3.8 ms at p99 |
-| 1,000 | 19,872 of 30,000 requests failed, the rest took about 20 seconds | 0 errors, 0.5 ms added at p50, 1.6 ms at p99 |
+| 150 | 0 errors, 1.0 ms added at p50, 5.9 ms at p99 | 0 errors, 0.7 ms added at p50, 1.9 ms at p99 |
+| 1,000 | 0 errors, but requests queue behind 188 threads and the median took 35 seconds | 0 errors, 0.3 ms added at p50 |
 
-Blood's non-streaming path cannot have more upstream calls in flight than it has worker threads. Rust's has no such cap.
+Blood's non-streaming path cannot have more upstream calls in flight than it has worker threads. Rust's has no such cap. Sending non-streaming calls through the same relay as streams would remove the cap, and this POC does not do that.
 
-The earlier closed-loop `wrk` run of the non-streaming path with no upstream delay is in `bench/RESULTS.md`. With both gateways on the same 4 cores and the typed Rust translation, Rust did about 40k requests per second against 19k for Blood on the small body, and the two were level on the 44 KB body at 64 connections (9.3k for Blood, 9.1k for Rust, ranges overlapping).
+The earlier closed-loop `wrk` run of the non-streaming path with no upstream delay is in `bench/RESULTS.md`. It predates the reactor change. With both gateways on the same 4 cores, Rust did about 40k requests per second against 19k for Blood on the small body, and the two were level on the 44 KB body at 64 connections.
 
 ### Soak and correctness
 
-`bench/soak.py` ran both gateways for 10 minutes at 200 streaming requests per second each (about 700 streams open), Blood on cores 0 and 1 and Rust on cores 2 and 3 at the same time.
+`bench/soak.py` ran both gateways for 10 minutes at 200 streaming requests per second each (about 700 streams open), Blood on cores 0 and 1 with 2 reactors and Rust on cores 2 and 3 at the same time.
 
 | | Blood | Rust |
 |---|---|---|
 | Requests, errors | 120,000, 0 | 120,000, 0 |
 | Success log lines | 120,000 | 120,000 |
 | Sum of logged costs, key spend | 243.18, 243.18 | 243.18, 243.18 |
-| Memory in minute 2, last minute | 31.1 MB, 32.0 MB | 94.7 MB, 99.4 MB |
+| Memory in minute 2, last minute | 36.4 MB, 36.9 MB | 93.4 MB, 98.1 MB |
 
 Neither gateway lost a request, a log line, or any spend, and neither grew in memory after the second minute. Every benchmark run above also had at least one success log line per successful request.
 
 ### Verdict
 
-On this evidence Blood is not better than Rust for a LiteLLM gateway, and for streaming it is worse where it matters most.
+For streaming traffic, which is most of what a LiteLLM gateway serves, this evidence no longer shows a winner on latency, and it favors Blood on capacity and memory.
 
-Rust wins latency. With realistic stream lengths it adds under 1 ms to the median time to first byte where Blood adds 10 to 165 ms, and the gap widens as more streams are open. The intervals exclude zero at 2 and 4 cores, and at 1 core for the median.
+Latency with realistic stream lengths is close. Rust is ahead on median time to first byte by 0.3 to 2 ms at 2 and 4 cores, and on p99 time to first byte at 2 cores. Every other latency comparison at 2 and 4 cores has an interval that includes zero. Rust uses about 30% less CPU per request when streams are long and slow.
 
-Rust wins concurrency. Blood streams on one reactor thread and runs non-streaming calls on a capped pool of blocking threads. Both are properties of Blood's `pkg/http` today, and adding cores does not help.
+Blood wins capacity on short, fast streams, holding 8,000 per second where Rust stops at about 3,000, with half the CPU per request. Blood wins memory everywhere in streaming, at about a third of Rust's.
 
-Blood wins memory, using about a third of what Rust used in every scenario, and it wins CPU per request on short streams with a fast upstream. It also fails more gently under overload.
+Rust wins non-streaming calls with a slow upstream, because Blood blocks a thread per call there.
 
-Not shown either way at 1 core for tail latency, and at the 3,000 per second capacity point.
+By the plan's rule (interval excludes zero and gap over 10%), Blood is better on streaming capacity and memory, Rust is better on median time to first byte and CPU for long streams, and tail latency is not shown either way.
+
+### What the reactor change moved
+
+4 cores, Blood only, milliseconds added over the mock.
+
+| Case | One reactor | One reactor per core |
+|---|---|---|
+| 1,200 open streams, time to first byte p50 | 17.7 | 0.7 |
+| 1,200 open streams, time to first byte p99 | 104.8 | 8.9 |
+| 1,200 open streams, whole stream p99 | 104.4 | -1.3 |
+| 4,000 open streams, time to first byte p50 | 164.5 | 0.8 |
+| 4,000 open streams, time to first byte p99 | 471.2 | 5.2 |
+| Capacity, 2,000 per second, p99 | 112 | 1.3 |
+| Capacity, 4,000 per second, p99 | 2,172 | -6.0 |
+| Capacity, 8,000 per second, errors | 13,789 of 144,000 | 0 |
+| CPU ms per request, 1,200 open streams | 2.8 | 3.3 |
 
 ### Limits of this result
 
-Everything ran against a local mock on loopback, on one shared VM. No request went to real Bedrock, so TLS and real network latency are not in these numbers. The capacity, in-flight, and non-streaming scenarios have 3 runs each, so only their large gaps should be trusted. Blood is at version 0.0.23 and its HTTP package may gain a multi-threaded relay, which would change the main result. The Blood gateway closes the client connection after each stream because `pkg/http` does that for relayed streams, while Rust keeps it alive, and the load generator reconnects as needed. The Rust gateway uses the system allocator and was not tuned for memory. Neither side was profiled beyond swapping Rust's SHA-256 for `ring`.
+Everything ran against a local mock on loopback, on one shared VM. No request went to real Bedrock, so TLS and real network latency are not in these numbers. The capacity, in-flight, and non-streaming scenarios have 3 runs each, so only their large gaps should be trusted. The capacity result rests on Rust needing twice the CPU per request, and the Rust gateway was not profiled for it. Reusing upstream connections better, a different allocator, or less copying per frame might close some of that gap. The Blood gateway closes the client connection after each stream because `pkg/http` does that for relayed streams, while Rust keeps it alive, and the load generator reconnects as needed. The Rust gateway uses the system allocator and was not tuned for memory. Neither side was profiled beyond swapping Rust's SHA-256 for `ring`.
 
 ## Layout
 

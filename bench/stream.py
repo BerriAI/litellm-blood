@@ -21,7 +21,7 @@ SCENARIOS = {
     # instant upstream, rising rate: where does each gateway stop keeping up
     "capacity": dict(stream=True, delay=0, gap=0, rates=[1000, 2000, 3000, 4000, 6000, 8000], cores=[4], runs=3, seconds=6, warmup=2),
     # 10 s streams, about 4,000 in flight
-    "inflight": dict(stream=True, delay=2000, gap=80, rates=[400], cores=[4], runs=3, seconds=15, warmup=11),
+    "inflight": dict(stream=True, delay=2000, gap=80, rates=[400, 800], cores=[4], runs=3, seconds=15, warmup=11),
     # non-streaming with a 1 s upstream. Blood holds a worker thread per unary call, so it gets 190 of them.
     "unary": dict(blood_workers=190, stream=False, delay=1000, gap=0, rates=[150, 1000], cores=[4], runs=3, seconds=10, warmup=3),
     "smoke": dict(stream=True, delay=100, gap=2, rates=[200], cores=[4], runs=1, seconds=3, warmup=1),
@@ -71,7 +71,7 @@ def rss_mb(pid, field="VmHWM"):
     return 0
 
 def start_gateway(gw, cores, log, workers):
-    env = {**os.environ, "PORT": "8080", "WORKERS": str(workers), "LOG_FILE": log, "GATEWAY_CONFIG": os.path.join(ROOT, "config.json"),
+    env = {**os.environ, "PORT": "8080", "WORKERS": str(workers), "REACTORS": str(cores), "LOG_FILE": log, "GATEWAY_CONFIG": os.path.join(ROOT, "config.json"),
            "BEDROCK_BASE_URL": "http://127.0.0.1:9000", "AWS_ACCESS_KEY_ID": "AKIDBENCH", "AWS_SECRET_ACCESS_KEY": "bench-secret", "AWS_REGION": "us-east-1"}
     open(log, "w").close()
     proc = subprocess.Popen(["taskset", "-c", ",".join(GATEWAY_CPUS[:cores]), f"bin/gateway-{gw}"], env=env, cwd=ROOT, stderr=subprocess.DEVNULL)
@@ -99,7 +99,7 @@ def one_run(name, sc, gw, cores, rate):
     if gw == "direct":
         url = "http://127.0.0.1:9000/model/m/" + ("converse-stream" if stream else "converse")
     else:
-        proc = start_gateway(gw, cores, log, sc.get("blood_workers", cores) if gw == "blood" else cores)
+        proc = start_gateway(gw, cores, log, max(1, sc.get("blood_workers", cores) // cores) if gw == "blood" else cores)
         url = "http://127.0.0.1:8080/v1/messages"
     load = loadgen(url, rate, sc["seconds"], sc["warmup"], bodies(stream))
     time.sleep(sc["warmup"] + 0.05)
