@@ -74,3 +74,7 @@ Numbers and method are in [bench/RESULTS.md](bench/RESULTS.md).
 - `blood/`: Blood gateway (`main.blood`) and tests.
 - `rust/`: Rust gateway (`src/main.rs`, axum + reqwest + mimalloc) the mock provider (`src/bin/mock_provider.rs`) and the open loop load generator (`src/bin/loadgen.rs`).
 - `bench/`: `parity.py`, `stream.py` (open loop runs), `analyze.py`, `soak.py`, request bodies, raw results.
+
+## License
+
+[MIT](LICENSE)
